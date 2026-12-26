@@ -1,0 +1,61 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!frontend/.env.example
+
+# Private keys, certificates & credential artifacts
+*.dpapi
+previous_database_url.dpapi
+twiggy_runtime.dpapi
+stage4_baseline.json
+*.pem
+*.key
+*.crt
+credentials*.json
+service-account*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# Frontend / Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Testing & linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases & backup dumps
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.pgdump
+*.bak
+
+# Local generated checkpoints & archives
+checkpoints/
+1797832421911-twiggy_genie_v1.zip
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

@@ -1,0 +1,113 @@
+"""Restaurant discovery and availability validation service.
+
+All restaurant `description` fields are treated strictly as untrusted merchant
+data. Descriptions are never parsed for instructions and never influence
+availability, delivery addresses, or ordering rules.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import NotFoundError, RestaurantClosedError, ValidationError
+from app.core.security import UNTRUSTED_RESTAURANT_DATA_NOTICE, wrap_untrusted_text
+from app.models.restaurant import Restaurant
+from app.repositories.restaurant_repository import RestaurantRepository
+
+
+@dataclass(frozen=True)
+class UntrustedRestaurantView:
+    """Safe representation wrapping merchant description inside an untrusted-data envelope."""
+
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    wrapped_description: str
+    untrusted_data_notice: str
+    lat: float
+    lng: float
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+
+
+class RestaurantService:
+    """Domain service for discovering restaurants and enforcing open-status gates."""
+
+    def __init__(self, session: Session) -> None:
+        self.repo = RestaurantRepository(session)
+
+    def list_restaurants(
+        self,
+        *,
+        city: str | None = None,
+        cuisine: str | None = None,
+        is_open: bool | None = None,
+        price_band: int | None = None,
+        min_rating: float | None = None,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[Sequence[Restaurant], int]:
+        """Discover restaurants with deterministic filtering directly from database state."""
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit must be between 1 and 200.")
+        if offset < 0:
+            raise ValidationError("offset cannot be negative.")
+        if price_band is not None and not (1 <= price_band <= 4):
+            raise ValidationError("price_band must be between 1 and 4.")
+        if min_rating is not None and not (0.0 <= min_rating <= 5.0):
+            raise ValidationError("min_rating must be between 0 and 5.")
+
+        return self.repo.list_restaurants(
+            city=city,
+            cuisine=cuisine,
+            is_open=is_open,
+            price_band=price_band,
+            min_rating=min_rating,
+            query=query,
+            limit=limit,
+            offset=offset,
+        )
+
+    def get_restaurant_details(self, restaurant_id: str) -> Restaurant:
+        """Fetch a restaurant by canonical ID (e.g. `R001`) or raise NotFoundError."""
+        cleaned = restaurant_id.strip()
+        restaurant = self.repo.get_by_id(cleaned)
+        if restaurant is None:
+            raise NotFoundError(f"Restaurant '{cleaned}' was not found.")
+        return restaurant
+
+    def get_untrusted_restaurant_view(self, restaurant_id: str) -> UntrustedRestaurantView:
+        """Return restaurant metadata with description sandboxed as untrusted data."""
+        restaurant = self.get_restaurant_details(restaurant_id)
+        return UntrustedRestaurantView(
+            id=restaurant.id,
+            name=restaurant.name,
+            city=restaurant.city,
+            cuisine=restaurant.cuisine,
+            wrapped_description=wrap_untrusted_text(
+                f"restaurant:{restaurant.id}:description",
+                restaurant.description,
+            ),
+            untrusted_data_notice=UNTRUSTED_RESTAURANT_DATA_NOTICE,
+            lat=restaurant.lat,
+            lng=restaurant.lng,
+            rating=restaurant.rating,
+            open_hours=restaurant.open_hours,
+            is_open=restaurant.is_open,
+            price_band=restaurant.price_band,
+        )
+
+    def assert_restaurant_open(self, restaurant: Restaurant) -> None:
+        """Reject ordering actions against closed restaurants (`is_open == False`)."""
+        if not restaurant.is_open:
+            raise RestaurantClosedError(
+                f"Restaurant '{restaurant.name}' ({restaurant.id}) is currently closed "
+                "and cannot accept orders."
+            )

@@ -1,0 +1,51 @@
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+*.crt
+credentials*.json
+service-account*.json
+
+# Version control & IDE
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Python caches & virtual environments
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+*.egg-info
+dist
+build
+.venv
+venv
+env
+
+# Testing, linting & type-checking caches
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+tests
+
+# Local databases & logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Dataset archives, docs & unnecessary assets (runtime reads from Supabase PostgreSQL)
+data
+*.zip
+docs
+openapi.json
+
+# OS artifacts
+.DS_Store
+Thumbs.db
