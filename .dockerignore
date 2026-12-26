@@ -1,6 +1,8 @@
 # Secrets & local environment
 .env
 .env.*
+*.dpapi
+stage4_baseline.json
 *.pem
 *.key
 *.crt
@@ -40,7 +42,10 @@ tests
 *.sqlite3
 *.log
 
-# Dataset archives, docs & unnecessary assets (runtime reads from Supabase PostgreSQL)
+# Dataset archives, docs, frontend & unnecessary assets (runtime reads from Supabase PostgreSQL)
+frontend
+checkpoints
+*.tsbuildinfo
 data
 *.zip
 docs

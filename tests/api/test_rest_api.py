@@ -879,3 +879,46 @@ def test_exported_openapi_json_matches_live_app() -> None:
     disk = json.loads((repo_root / "openapi.json").read_text(encoding="utf-8"))
     live = create_app(Settings(app_env="test", database_url="sqlite:///:memory:")).openapi()
     assert live == disk
+
+
+def test_production_disables_public_docs_and_rejects_wildcard_cors(
+    sqlite_session: Session,
+) -> None:
+    prod_settings = Settings(
+        app_env="production",
+        cors_allowed_origins="https://twiggy-genie.pages.dev",
+        database_url="sqlite:///:memory:",
+    )
+    prod_app = create_app(prod_settings)
+    prod_app.dependency_overrides[get_db] = lambda: sqlite_session
+
+    with TestClient(prod_app) as client:
+        assert client.get("/docs").status_code == 404
+        assert client.get("/redoc").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+        assert client.get("/api/restaurants").status_code == 200
+        health_resp = client.get("/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json()["database"]["ok"] is True
+
+    # Schema generation still works programmatically for contract checks.
+    assert "/health" in prod_app.openapi()["paths"]
+    prod_app.dependency_overrides.clear()
+
+    # Explicit opt-in flag restores docs if deliberately enabled.
+    opt_in_app = create_app(
+        Settings(
+            app_env="production",
+            expose_api_docs=True,
+            cors_allowed_origins="https://twiggy-genie.pages.dev",
+            database_url="sqlite:///:memory:",
+        )
+    )
+    with TestClient(opt_in_app) as client:
+        assert client.get("/docs").status_code == 200
+        assert client.get("/redoc").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+
+    # Wildcard subdomain CORS origins are also rejected in production.
+    with pytest.raises(ValueError, match="Wildcard"):
+        create_app(Settings(app_env="production", cors_allowed_origins="https://*.pages.dev"))

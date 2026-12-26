@@ -21,9 +21,9 @@ logger = logging.getLogger(__name__)
 
 def _validate_cors_origins(settings: Settings) -> list[str]:
     origins = settings.cors_origins_list
-    if settings.app_env == "production" and "*" in origins:
+    if settings.app_env == "production" and any("*" in origin for origin in origins):
         raise ValueError(
-            "Wildcard '*' is not allowed in CORS_ALLOWED_ORIGINS when APP_ENV='production'."
+            "Wildcard origins are not allowed in CORS_ALLOWED_ORIGINS when APP_ENV='production'."
         )
     return origins
 
@@ -45,7 +45,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     cfg = settings or get_settings()
     origins = _validate_cors_origins(cfg)
-    allow_credentials = "*" not in origins
+    allow_credentials = not any("*" in origin for origin in origins)
+    expose_docs = cfg.should_expose_api_docs
 
     app = FastAPI(
         title=cfg.app_name,
@@ -56,9 +57,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "provisional ETA, order preview/confirmation, and structured chat endpoints "
             "for the existing Floot frontend."
         ),
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if expose_docs else None,
+        redoc_url="/redoc" if expose_docs else None,
+        openapi_url="/openapi.json" if expose_docs else None,
         lifespan=lifespan,
     )
 

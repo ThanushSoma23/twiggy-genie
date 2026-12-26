@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     app_name: str = "Twiggy Genie API"
     app_env: Literal["development", "staging", "production", "test"] = "development"
     app_debug: bool = False
+    expose_api_docs: bool | None = Field(
+        default=None,
+        description=(
+            "Expose /docs, /redoc, and /openapi.json. "
+            "When unset (None), enabled in non-production environments and disabled in production."
+        ),
+    )
     log_level: str = "INFO"
     api_prefix: str = "/api"
     cors_allowed_origins: str = "http://localhost:3000,http://localhost:5173"
@@ -164,6 +171,13 @@ class Settings(BaseSettings):
         if value is None:
             return "auto"
         return str(value).strip().lower()
+
+    @property
+    def should_expose_api_docs(self) -> bool:
+        """Return True when interactive OpenAPI docs (/docs, /redoc, /openapi.json) are enabled."""
+        if self.expose_api_docs is not None:
+            return self.expose_api_docs
+        return self.app_env != "production"
 
     @property
     def cors_origins_list(self) -> list[str]:

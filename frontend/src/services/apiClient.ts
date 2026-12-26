@@ -567,10 +567,21 @@ interface RequestOptions extends RequestInit {
   timeoutMs?: number;
 }
 
+const DEFAULT_TIMEOUT_MS = 65000;
+const MAX_SAFE_RETRIES = 1;
+const SAFE_RETRY_DELAY_MS = 2000;
+const SAFE_RETRY_METHODS = new Set(['GET', 'HEAD']);
+const RETRYABLE_WAKEUP_STATUSES = new Set([502, 503, 504]);
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 async function request<T>(
   path: string,
   options: RequestOptions = {},
-  _isRetry = false,
+  _authRetried = false,
+  _safeRetryCount = 0,
 ): Promise<T> {
   if (!IS_BACKEND_CONFIGURED) {
     throw new APIRequestError(0, {
@@ -579,8 +590,14 @@ async function request<T>(
     });
   }
 
+  const method = (options.method ?? 'GET').toUpperCase();
+  const canRetrySafe = SAFE_RETRY_METHODS.has(method) && _safeRetryCount < MAX_SAFE_RETRIES;
+
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 25000);
+  const timeout = window.setTimeout(
+    () => controller.abort(),
+    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  );
 
   const headers = new Headers(options.headers);
   if (!headers.has('Content-Type') && options.body) {
@@ -608,11 +625,16 @@ async function request<T>(
       headers,
       signal: controller.signal,
     });
-    if (response.status === 401 && options.requiresAuth && !_isRetry) {
+    if (response.status === 401 && options.requiresAuth && !_authRetried) {
       const refreshed = await refreshAccessToken();
       if (refreshed) {
-        return request<T>(path, options, true);
+        return request<T>(path, options, true, _safeRetryCount);
       }
+    }
+    if (RETRYABLE_WAKEUP_STATUSES.has(response.status) && canRetrySafe) {
+      window.clearTimeout(timeout);
+      await delay(SAFE_RETRY_DELAY_MS);
+      return request<T>(path, options, _authRetried, _safeRetryCount + 1);
     }
     if (!response.ok) {
       let errPayload: APIErrorPayload = {
@@ -631,9 +653,14 @@ async function request<T>(
     if (err instanceof APIRequestError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new APIRequestError(408, {
-        error: 'The request timed out. Please try again.',
+        error: 'The request timed out while waiting for the server. Please try again.',
         code: 'request_timeout',
       });
+    }
+    if (canRetrySafe) {
+      window.clearTimeout(timeout);
+      await delay(SAFE_RETRY_DELAY_MS);
+      return request<T>(path, options, _authRetried, _safeRetryCount + 1);
     }
     throw new APIRequestError(0, {
       error: 'Unable to reach the Twiggy Genie backend server. Check that FastAPI is running.',

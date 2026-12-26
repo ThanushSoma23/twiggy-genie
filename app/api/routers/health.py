@@ -41,12 +41,17 @@ def health_check(session: Session = Depends(get_db)) -> JSONResponse:
         )
 
     is_ok = bool(db_health.get("ok"))
+    public_db_health = (
+        {k: v for k, v in db_health.items() if k != "server_version"}
+        if settings.app_env == "production"
+        else db_health
+    )
     return JSONResponse(
         status_code=status.HTTP_200_OK if is_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
         content={
             "status": "ok" if is_ok else "degraded",
             "version": __version__,
             "environment": settings.app_env,
-            "database": db_health,
+            "database": public_db_health,
         },
     )
