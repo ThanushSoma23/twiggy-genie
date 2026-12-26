@@ -22,6 +22,7 @@ from typing import Any
 from app.agent.constraints import extract_constraints_from_text
 from app.agent.provider import AgentPlan, AgentProviderError, LLMProvider
 from app.agent.state import (
+    _DIET_STRICTNESS,
     ConversationConstraints,
     InMemoryConversationStore,
     merge_constraints,
@@ -37,6 +38,82 @@ from app.schemas.order import OrderPreviewResponse
 logger = logging.getLogger(__name__)
 
 _APPROVED_TOOLS: frozenset[str] = frozenset(TOOL_NAMES)
+
+# Non-dish filter/filler words that LLMs occasionally put into search_dishes.query.
+# Stripping them prevents SQL ILIKE '%vegetarian dinner%' from returning zero dishes.
+_NON_DISH_QUERY_TOKENS: frozenset[str] = frozenset(
+    {
+        "veg",
+        "vegetarian",
+        "nonveg",
+        "non",
+        "jain",
+        "friendly",
+        "pure",
+        "egg",
+        "eggetarian",
+        "spicy",
+        "extra",
+        "very",
+        "super",
+        "mild",
+        "bland",
+        "light",
+        "dinner",
+        "lunch",
+        "breakfast",
+        "brunch",
+        "snack",
+        "snacks",
+        "meal",
+        "meals",
+        "food",
+        "dish",
+        "dishes",
+        "item",
+        "items",
+        "option",
+        "options",
+        "suggestion",
+        "suggestions",
+        "something",
+        "anything",
+        "healthy",
+        "tasty",
+        "good",
+        "nice",
+        "best",
+        "popular",
+        "cheap",
+        "budget",
+        "under",
+        "below",
+        "without",
+        "no",
+        "and",
+        "or",
+        "in",
+        "for",
+        "with",
+        "me",
+        "please",
+    }
+)
+
+
+def _sanitize_search_query(raw_query: Any, extracted_query: str | None) -> str | None:
+    """Keep literal dish keywords and drop filter/filler phrases from search_dishes.query."""
+    if extracted_query:
+        return extracted_query
+    if not isinstance(raw_query, str):
+        return None
+    cleaned = raw_query.strip()
+    if not cleaned:
+        return None
+    tokens = [tok for tok in cleaned.lower().replace("-", " ").split() if tok]
+    if tokens and all(tok in _NON_DISH_QUERY_TOKENS for tok in tokens):
+        return None
+    return cleaned
 
 
 class TwiggyAgentOrchestrator:
@@ -74,10 +151,11 @@ class TwiggyAgentOrchestrator:
         )
 
         # 2. Merge explicit structured request fields + deterministic text extraction.
+        # An explicit city named in the user's message overrides ambient header city.
         extracted = extract_constraints_from_text(payload.message)
         state.constraints = merge_constraints(
             state.constraints,
-            city=payload.city or extracted.city,
+            city=extracted.city or payload.city,
             delivery_address=payload.delivery_address,
             diet_type=(
                 payload.diet_type.value if payload.diet_type is not None else extracted.diet_type
@@ -95,9 +173,35 @@ class TwiggyAgentOrchestrator:
             selected_dish_id=extracted.dish_id,
         )
 
-        # Sync executor defaults so every MCP tool call inherits monotonic safety constraints.
+        # Sync executor defaults so every MCP tool call inherits monotonic safety constraints,
+        # restoring the original context defaults afterwards so distinct conversations never leak.
+        orig_ctx_diet = ctx.default_diet_type
+        orig_ctx_allergens = list(ctx.default_excluded_allergens)
         ctx.default_diet_type = state.constraints.diet_type
         ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+        try:
+            return self._handle_message_inner(
+                payload,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                state=state,
+                extracted=extracted,
+                ctx=ctx,
+            )
+        finally:
+            ctx.default_diet_type = orig_ctx_diet
+            ctx.default_excluded_allergens = orig_ctx_allergens
+
+    def _handle_message_inner(
+        self,
+        payload: ChatRequest,
+        *,
+        session_id: str,
+        conversation_id: str,
+        state: Any,
+        extracted: Any,
+        ctx: Any,
+    ) -> ChatResponse:
 
         # Record user turn before planning.
         state.add_message("user", payload.message)
@@ -179,6 +283,7 @@ class TwiggyAgentOrchestrator:
                     call.name,
                     dict(call.arguments),
                     state.constraints,
+                    search_query=extracted.search_query,
                     user_explicit_confirm=extracted.explicit_confirm,
                     user_explicit_hv_confirm=extracted.explicit_high_value_confirm,
                 )
@@ -247,6 +352,52 @@ class TwiggyAgentOrchestrator:
                     "explicitly confirm before placing the order."
                 )
 
+            # If the LLM did not call search_dishes (e.g., returned empty tool_calls) and
+            # did not perform a cart/order action, run deterministic MCP search so users
+            # always receive grounded dish options or a clear empty-result explanation.
+            did_non_search_action = (
+                order_confirmed_ok
+                or order_preview is not None
+                or any(t in ("add_to_cart", "update_cart", "remove_from_cart") for t in tool_trace)
+            )
+            if (
+                not recommendations
+                and not did_non_search_action
+                and not extracted.is_ambiguous
+                and "search_dishes" not in tool_trace
+                and not (state.constraints.awaiting_confirmation and extracted.explicit_confirm)
+            ):
+                (
+                    fallback_msg,
+                    recommendations,
+                    fallback_questions,
+                    fallback_confirm,
+                ) = self._run_deterministic_fallback(
+                    state.constraints,
+                    extracted_ambiguous=False,
+                    search_query=extracted.search_query,
+                    explicit_confirm=extracted.explicit_confirm,
+                    explicit_hv_confirm=extracted.explicit_high_value_confirm,
+                    tool_trace=tool_trace,
+                    safety_notes=safety_notes,
+                )
+                assistant_message = fallback_msg
+                clarifying_questions = fallback_questions
+                requires_confirmation = requires_confirmation or fallback_confirm
+            elif (
+                not recommendations
+                and not did_non_search_action
+                and "search_dishes" in tool_trace
+            ):
+                assistant_message = self._build_no_match_message(
+                    state.constraints,
+                    extracted.search_query,
+                )
+                if not clarifying_questions:
+                    clarifying_questions = [
+                        "Would you like to relax your budget or try another city?"
+                    ]
+
             if not assistant_message:
                 if order_confirmed_ok:
                     assistant_message = (
@@ -261,9 +412,9 @@ class TwiggyAgentOrchestrator:
                         f"Found {len(recommendations)} safe dish option(s) matching your rules."
                     )
                 else:
-                    assistant_message = (
-                        "I checked your request against backend rules. "
-                        "Let me know any missing preferences to continue."
+                    assistant_message = self._build_no_match_message(
+                        state.constraints,
+                        extracted.search_query,
                     )
         else:
             # Safe deterministic MCP-backed fallback handler.
@@ -314,6 +465,7 @@ class TwiggyAgentOrchestrator:
         args: dict[str, Any],
         constraints: ConversationConstraints,
         *,
+        search_query: str | None = None,
         user_explicit_confirm: bool,
         user_explicit_hv_confirm: bool,
     ) -> dict[str, Any]:
@@ -325,8 +477,12 @@ class TwiggyAgentOrchestrator:
             "update_cart",
             "preview_order",
         ):
-            if constraints.diet_type and not args.get("diet_type"):
-                args["diet_type"] = constraints.diet_type
+            if constraints.diet_type:
+                requested_diet = str(args.get("diet_type") or "").strip().lower()
+                active_rank = _DIET_STRICTNESS.get(constraints.diet_type, 0)
+                requested_rank = _DIET_STRICTNESS.get(requested_diet, -1)
+                if requested_rank < active_rank:
+                    args["diet_type"] = constraints.diet_type
             existing_req = list(args.get("excluded_allergens") or [])
             args["excluded_allergens"] = sorted(
                 {str(a).strip().lower() for a in [*existing_req, *constraints.excluded_allergens]}
@@ -334,10 +490,33 @@ class TwiggyAgentOrchestrator:
 
         if tool_name == "search_dishes":
             args["only_open_restaurants"] = True
-            if constraints.city and not args.get("city"):
+            # Normalize common LLM argument aliases safely.
+            if "budget" in args and "max_price" not in args:
+                args["max_price"] = args.pop("budget")
+            else:
+                args.pop("budget", None)
+            if constraints.city:
                 args["city"] = constraints.city
             if constraints.budget and not args.get("max_price"):
                 args["max_price"] = constraints.budget
+            if (
+                constraints.min_spice_level is not None
+                and args.get("min_spice_level") is None
+            ):
+                args["min_spice_level"] = constraints.min_spice_level
+            if (
+                constraints.max_spice_level is not None
+                and args.get("max_spice_level") is None
+            ):
+                args["max_spice_level"] = constraints.max_spice_level
+            sanitized_query = _sanitize_search_query(args.get("query"), search_query)
+            if sanitized_query:
+                args["query"] = sanitized_query
+            else:
+                args.pop("query", None)
+            raw_limit = args.get("limit")
+            if not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 10:
+                args["limit"] = 5
 
         if tool_name in ("add_to_cart", "update_cart", "preview_order") and constraints.budget:
             args["budget_limit"] = constraints.budget
@@ -463,8 +642,7 @@ class TwiggyAgentOrchestrator:
 
         if not recs:
             return (
-                "No safe dishes matched all of your active constraints. "
-                "Would you like to relax your budget or try another cuisine?",
+                self._build_no_match_message(constraints, search_query),
                 [],
                 questions or ["Would you like to adjust your budget or dish preference?"],
                 False,
@@ -474,4 +652,30 @@ class TwiggyAgentOrchestrator:
             recs,
             questions,
             False,
+        )
+
+    @staticmethod
+    def _build_no_match_message(
+        constraints: ConversationConstraints,
+        search_query: str | None,
+    ) -> str:
+        active: list[str] = []
+        if search_query:
+            active.append(f"dish '{search_query}'")
+        if constraints.city:
+            active.append(f"city {constraints.city}")
+        if constraints.diet_type:
+            active.append(f"diet {constraints.diet_type}")
+        if constraints.excluded_allergens:
+            active.append(f"excluding {', '.join(constraints.excluded_allergens)}")
+        if constraints.budget:
+            active.append(f"budget <= INR {constraints.budget}")
+        if constraints.min_spice_level is not None:
+            active.append(f"spice >= {constraints.min_spice_level}")
+        if constraints.max_spice_level is not None:
+            active.append(f"spice <= {constraints.max_spice_level}")
+        summary = f" ({', '.join(active)})" if active else ""
+        return (
+            f"No safe dishes matched all of your active constraints{summary}. "
+            "Try relaxing your budget, changing the dish keyword, or selecting another city."
         )

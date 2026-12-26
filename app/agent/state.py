@@ -106,6 +106,29 @@ def merge_constraints(
     # only if the existing limit is absent or caller explicitly sets a new positive budget.
     new_budget = budget if (budget is not None and budget > 0) else existing.budget
 
+    # Preserve spice bounds monotonically unless the new turn explicitly introduces
+    # a conflicting bound (e.g., "spicy" after an earlier "mild" turn).
+    new_min_spice = (
+        min_spice_level if min_spice_level is not None else existing.min_spice_level
+    )
+    new_max_spice = (
+        max_spice_level if max_spice_level is not None else existing.max_spice_level
+    )
+    if (
+        min_spice_level is not None
+        and max_spice_level is None
+        and new_max_spice is not None
+        and min_spice_level > new_max_spice
+    ):
+        new_max_spice = None
+    elif (
+        max_spice_level is not None
+        and min_spice_level is None
+        and new_min_spice is not None
+        and max_spice_level < new_min_spice
+    ):
+        new_min_spice = None
+
     return ConversationConstraints(
         city=city.strip() if city and city.strip() else existing.city,
         delivery_address=(
@@ -118,12 +141,8 @@ def merge_constraints(
         diet_type=new_diet,
         excluded_allergens=merged_allergens,
         cuisine=cuisine.strip() if cuisine and cuisine.strip() else existing.cuisine,
-        min_spice_level=(
-            min_spice_level if min_spice_level is not None else existing.min_spice_level
-        ),
-        max_spice_level=(
-            max_spice_level if max_spice_level is not None else existing.max_spice_level
-        ),
+        min_spice_level=new_min_spice,
+        max_spice_level=new_max_spice,
         budget=new_budget,
         quantity=quantity if (quantity is not None and quantity > 0) else existing.quantity,
         selected_restaurant_id=(

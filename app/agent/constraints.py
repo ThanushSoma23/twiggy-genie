@@ -177,9 +177,61 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
     is_ambiguous = lowered in _AMBIGUOUS_MESSAGES
 
     search_query: str | None = None
-    keywords = ("biryani", "dosa", "paneer", "prawn", "fried rice", "curry", "dessert", "salad")
+    keywords = (
+        "hyderabadi chicken biryani",
+        "mysore masala dosa",
+        "chocolate brownie",
+        "veg hakka noodles",
+        "veg dum biryani",
+        "veg manchurian",
+        "paneer biryani",
+        "mutton biryani",
+        "butter chicken",
+        "chilli paneer",
+        "chole bhature",
+        "millet khichdi",
+        "aloo paratha",
+        "hakka noodles",
+        "gulab jamun",
+        "dal makhani",
+        "kadai paneer",
+        "quinoa salad",
+        "masala dosa",
+        "idli sambar",
+        "prawn curry",
+        "crab masala",
+        "fried rice",
+        "medu vada",
+        "rava upma",
+        "pani puri",
+        "pav bhaji",
+        "vada pav",
+        "bhel puri",
+        "manchurian",
+        "rasmalai",
+        "fish fry",
+        "brownie",
+        "biryani",
+        "paratha",
+        "noodles",
+        "khichdi",
+        "dabeli",
+        "paneer",
+        "tikka",
+        "chole",
+        "prawn",
+        "salad",
+        "curry",
+        "dosa",
+        "idli",
+        "vada",
+        "upma",
+        "crab",
+        "fish",
+        "dal",
+    )
     for keyword in keywords:
-        if keyword in lowered:
+        if re.search(rf"\b{re.escape(keyword)}(?:s|es)?\b", lowered):
             search_query = keyword
             break
 
