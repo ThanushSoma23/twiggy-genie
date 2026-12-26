@@ -3,28 +3,43 @@
 Key invariants:
 - The LLM NEVER accesses the database directly and NEVER decides dish safety itself.
 - Every tool call executes through `TwiggyMCPExecutor` against Phase 4 services.
-- Saved + active customer constraints (allergens, diet, budget, city, delivery address)
-  are preserved monotonically across turns and cannot be removed by the LLM or tool output.
+- Allergen exclusions are strictly monotonic and never automatically removed.
+- Saved profile dietary restrictions ask for confirmation before temporary override;
+  temporary conversation preferences can be updated when the USER explicitly changes mood;
+  LLM hallucinations can never silently relax an active dietary restriction.
 - Restaurant descriptions are sandboxed as untrusted data and can never change addresses,
   mark other restaurants closed, or bypass confirmation.
 - `confirm_order` is blocked unless the USER's own message explicitly confirms (and
   passes the second high-value confirmation gate when total > INR 2,000).
-- Falls back cleanly to deterministic MCP-backed orchestration whenever the LLM provider
-  is unconfigured, unavailable, or returns invalid output.
+- Supports shortlist memory, ordinal references ("the second one"), dish comparisons,
+  "bored of X" exclusions, "make it cheaper", "show me something different", cuisine-aware
+  searches via `search_restaurants`, and natural grounded replies via `synthesize_reply`.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
-from app.agent.constraints import extract_constraints_from_text
-from app.agent.provider import AgentPlan, AgentProviderError, LLMProvider
+from app.agent.constraints import (
+    ExtractedConstraints,
+    canonicalize_allergens,
+    extract_constraints_from_text,
+)
+from app.agent.provider import (
+    AgentPlan,
+    AgentProviderError,
+    LLMProvider,
+    strip_markdown_formatting,
+)
 from app.agent.state import (
     _DIET_STRICTNESS,
     ConversationConstraints,
     InMemoryConversationStore,
+    ShortlistItem,
     merge_constraints,
 )
 from app.core.security import DIETARY_SAFETY_DISCLAIMER
@@ -38,9 +53,9 @@ from app.schemas.order import OrderPreviewResponse
 logger = logging.getLogger(__name__)
 
 _APPROVED_TOOLS: frozenset[str] = frozenset(TOOL_NAMES)
+_VARIANT_SUFFIX_RE = re.compile(r"\s+\((?:regular|large|combo|special)\)$", re.IGNORECASE)
 
 # Non-dish filter/filler words that LLMs occasionally put into search_dishes.query.
-# Stripping them prevents SQL ILIKE '%vegetarian dinner%' from returning zero dishes.
 _NON_DISH_QUERY_TOKENS: frozenset[str] = frozenset(
     {
         "veg",
@@ -97,8 +112,20 @@ _NON_DISH_QUERY_TOKENS: frozenset[str] = frozenset(
         "with",
         "me",
         "please",
+        "surprise",
+        "hungry",
+        "starving",
+        "sweet",
+        "dessert",
+        "desserts",
+        "comfort",
+        "comforting",
     }
 )
+
+
+def _normalize_base_dish_name(name: str) -> str:
+    return _VARIANT_SUFFIX_RE.sub("", name.strip().lower()).strip()
 
 
 def _sanitize_search_query(raw_query: Any, extracted_query: str | None) -> str | None:
@@ -116,6 +143,121 @@ def _sanitize_search_query(raw_query: Any, extracted_query: str | None) -> str |
     return cleaned
 
 
+def _dish_to_shortlist_item(dish: DishRead) -> ShortlistItem:
+    return ShortlistItem(
+        dish_id=dish.id,
+        name=dish.name,
+        restaurant_id=dish.restaurant_id,
+        price=int(dish.price),
+        veg_type=dish.veg_type.value if hasattr(dish.veg_type, "value") else str(dish.veg_type),
+        jain_friendly=bool(dish.jain_friendly),
+        spice_level=int(dish.spice_level),
+        allergens=list(dish.allergens),
+        prep_minutes=int(dish.prep_minutes),
+        rating=float(dish.rating),
+    )
+
+
+def _dish_to_public_dict(dish: DishRead) -> dict[str, Any]:
+    veg_val = dish.veg_type.value if hasattr(dish.veg_type, "value") else str(dish.veg_type)
+    return {
+        "id": dish.id,
+        "name": dish.name,
+        "restaurant_id": dish.restaurant_id,
+        "price": int(dish.price),
+        "veg_type": veg_val,
+        "jain_friendly": bool(dish.jain_friendly),
+        "spice_level": int(dish.spice_level),
+        "allergens": list(dish.allergens),
+        "prep_minutes": int(dish.prep_minutes),
+        "rating": float(dish.rating),
+    }
+
+
+def _diet_value(diet: DietType | str | None) -> str | None:
+    if diet is None:
+        return None
+    raw = diet.value if isinstance(diet, DietType) else str(diet)
+    cleaned = raw.strip().lower()
+    return cleaned or None
+
+
+def _select_diverse_dishes(
+    candidates: Sequence[DishRead],
+    *,
+    rejected_ids: set[str],
+    rejected_keywords: Sequence[str],
+    limit: int = 5,
+) -> list[DishRead]:
+    """Filter rejections and pick diverse recommendations (unique base names & kitchens)."""
+    filtered: list[DishRead] = []
+    lowered_kws = [kw.strip().lower() for kw in rejected_keywords if kw.strip()]
+    for dish in candidates:
+        if dish.id in rejected_ids:
+            continue
+        lowered_name = dish.name.lower()
+        if any(kw in lowered_name for kw in lowered_kws):
+            continue
+        filtered.append(dish)
+
+    selected: list[DishRead] = []
+    seen_ids: set[str] = set()
+    seen_base_names: set[str] = set()
+    seen_restaurants: set[str] = set()
+
+    # Pass 1: unique base dish name AND unique restaurant.
+    for dish in filtered:
+        base = _normalize_base_dish_name(dish.name)
+        if dish.id in seen_ids or base in seen_base_names or dish.restaurant_id in seen_restaurants:
+            continue
+        selected.append(dish)
+        seen_ids.add(dish.id)
+        seen_base_names.add(base)
+        seen_restaurants.add(dish.restaurant_id)
+        if len(selected) >= limit:
+            return selected
+
+    # Pass 2: unique base dish name (allow same restaurant if needed).
+    for dish in filtered:
+        base = _normalize_base_dish_name(dish.name)
+        if dish.id in seen_ids or base in seen_base_names:
+            continue
+        selected.append(dish)
+        seen_ids.add(dish.id)
+        seen_base_names.add(base)
+        if len(selected) >= limit:
+            return selected
+
+    # Pass 3: fill remaining slots with any safe non-rejected dishes.
+    for dish in filtered:
+        if dish.id in seen_ids:
+            continue
+        selected.append(dish)
+        seen_ids.add(dish.id)
+        if len(selected) >= limit:
+            break
+
+    return selected
+
+
+def _resolve_referenced_items(
+    shortlist: Sequence[ShortlistItem],
+    indices: Sequence[int],
+) -> list[ShortlistItem]:
+    resolved: list[ShortlistItem] = []
+    seen: set[str] = set()
+    for idx in indices:
+        if not shortlist:
+            break
+        target = shortlist[-1] if idx == -1 else (
+            shortlist[idx - 1] if 1 <= idx <= len(shortlist) else None
+        )
+        if target is not None and target.dish_id not in seen:
+            resolved.append(target)
+            seen.add(target.dish_id)
+    return resolved
+
+
 class TwiggyAgentOrchestrator:
     """Orchestrates multi-turn intent extraction, MCP tool execution, and safe fallback."""
 
@@ -126,60 +268,225 @@ class TwiggyAgentOrchestrator:
         provider: LLMProvider | None = None,
         store: InMemoryConversationStore | None = None,
         max_tool_calls: int = 6,
+        profile_diet_type: DietType | str | None = None,
+        profile_excluded_allergens: Sequence[str] | None = None,
     ) -> None:
         self.executor = executor
         self.provider = provider
         self.store = store or InMemoryConversationStore()
         self.max_tool_calls = max_tool_calls
+        self.profile_diet_type = _diet_value(profile_diet_type)
+        self.profile_excluded_allergens = canonicalize_allergens(
+            list(profile_excluded_allergens or [])
+        )
 
     def handle_message(self, payload: ChatRequest, *, session_id: str) -> ChatResponse:
         """Process one user chat turn safely through MCP tools."""
         conversation_id = (payload.conversation_id or f"conv-{uuid.uuid4().hex[:12]}").strip()
         state = self.store.get_or_create(session_id, conversation_id)
 
-        # 1. Seed state with context defaults (e.g. saved user DB profile).
+        # 1. Seed persistent profile metadata once / keep profile allergens unioned.
         ctx = self.executor.context
-        ctx_diet = (
-            ctx.default_diet_type.value
-            if isinstance(ctx.default_diet_type, DietType)
-            else ctx.default_diet_type
-        )
-        state.constraints = merge_constraints(
-            state.constraints,
-            diet_type=ctx_diet,
-            excluded_allergens=list(ctx.default_excluded_allergens),
-        )
+        if self.profile_diet_type is not None:
+            state.constraints.profile_diet_type = self.profile_diet_type
+        if self.profile_excluded_allergens:
+            state.constraints.profile_excluded_allergens = canonicalize_allergens(
+                [*state.constraints.profile_excluded_allergens, *self.profile_excluded_allergens]
+            )
 
-        # 2. Merge explicit structured request fields + deterministic text extraction.
-        # An explicit city named in the user's message overrides ambient header city.
+        ctx_diet = _diet_value(ctx.default_diet_type)
+        if not state.constraints.profile_diet_override_confirmed:
+            state.constraints = merge_constraints(
+                state.constraints,
+                diet_type=ctx_diet,
+                excluded_allergens=canonicalize_allergens(list(ctx.default_excluded_allergens)),
+            )
+        else:
+            # Keep allergens strictly monotonic even after a confirmed diet override.
+            state.constraints = merge_constraints(
+                state.constraints,
+                excluded_allergens=canonicalize_allergens(list(ctx.default_excluded_allergens)),
+            )
+
+        # 2. Deterministically extract user-level signals (city, diet, mood, ordinals, etc.).
         extracted = extract_constraints_from_text(payload.message)
-        state.constraints = merge_constraints(
-            state.constraints,
-            city=extracted.city or payload.city,
-            delivery_address=payload.delivery_address,
-            diet_type=(
-                payload.diet_type.value if payload.diet_type is not None else extracted.diet_type
-            ),
-            excluded_allergens=[
-                *payload.excluded_allergens,
-                *extracted.excluded_allergens,
-            ],
-            cuisine=extracted.cuisine,
-            min_spice_level=extracted.min_spice_level,
-            max_spice_level=extracted.max_spice_level,
-            budget=payload.max_price or extracted.budget,
-            quantity=extracted.quantity,
-            selected_restaurant_id=extracted.restaurant_id,
-            selected_dish_id=extracted.dish_id,
-        )
+        tool_trace: list[str] = []
+        safety_notes: list[str] = [
+            "All dietary, allergen, cart, and order checks are enforced by backend services."
+        ]
 
-        # Sync executor defaults so every MCP tool call inherits monotonic safety constraints,
-        # restoring the original context defaults afterwards so distinct conversations never leak.
+        # Save original executor defaults and restore on exit so distinct conversations never leak.
         orig_ctx_diet = ctx.default_diet_type
         orig_ctx_allergens = list(ctx.default_excluded_allergens)
-        ctx.default_diet_type = state.constraints.diet_type
-        ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
         try:
+            # 3. Check pending saved-profile diet override confirmation BEFORE changing diet.
+            pending_reply = self._handle_pending_diet_override(
+                state.constraints,
+                extracted,
+                payload.message,
+                safety_notes,
+            )
+            if pending_reply is not None:
+                msg, recs, qs = pending_reply
+                state.add_message("user", payload.message)
+                state.add_message("assistant", msg)
+                state.constraints.last_pending_questions = qs
+                ctx.default_diet_type = state.constraints.diet_type
+                ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+                cart_summary = self._fetch_cart_summary(tool_trace)
+                has_provider = bool(self.provider and self.provider.is_available())
+                return self._build_response(
+                    conversation_id=conversation_id,
+                    session_id=session_id,
+                    mode="agent" if has_provider else "deterministic_fallback",
+                    agent_ready=has_provider,
+                    assistant_message=msg,
+                    recommendations=recs,
+                    clarifying_questions=qs,
+                    safety_notes=self._append_active_constraint_notes(
+                        safety_notes, state.constraints
+                    ),
+                    cart=cart_summary,
+                    order_preview=None,
+                    requires_confirmation=state.constraints.awaiting_confirmation,
+                    tool_trace=tool_trace,
+                    constraints=state.constraints,
+                )
+
+            # 4. Handle explicit user diet relaxation / mood change safely.
+            diet_prompt_needed: str | None = None
+            allow_temp_diet_relax = False
+            requested_diet = (
+                payload.diet_type.value if payload.diet_type is not None else extracted.diet_type
+            )
+            if extracted.explicit_diet_relax and state.constraints.diet_type in ("veg", "jain"):
+                target_diet = "nonveg" if extracted.diet_type == "nonveg" else None
+                profile_is_strict = (
+                    state.constraints.profile_diet_type in ("veg", "jain")
+                    and not state.constraints.profile_diet_override_confirmed
+                )
+                if profile_is_strict:
+                    # Saved profile diet -> ask confirmation before overriding for this chat!
+                    state.constraints.pending_diet_override = target_diet or "nonveg"
+                    diet_prompt_needed = state.constraints.diet_type
+                    requested_diet = None
+                else:
+                    # Temporary conversation preference -> allow explicit user override!
+                    allow_temp_diet_relax = True
+                    state.constraints.diet_type = target_diet
+                    requested_diet = target_diet
+                    state.constraints.pending_diet_override = None
+
+            # 5. Apply topic switch / rejections / "make it cheaper" BEFORE planning.
+            if extracted.topic_switch:
+                if extracted.cuisine:
+                    state.constraints.cuisine = extracted.cuisine
+                    state.constraints.last_search_query = None
+                elif extracted.search_query:
+                    state.constraints.cuisine = None
+                    state.constraints.last_search_query = extracted.search_query
+                elif extracted.mood == "sweet":
+                    state.constraints.cuisine = "Desserts"
+                    state.constraints.last_search_query = None
+                elif extracted.mood == "light":
+                    state.constraints.cuisine = "Healthy"
+                    state.constraints.last_search_query = None
+                state.constraints.current_topic = (
+                    extracted.cuisine or extracted.search_query or extracted.mood or "discovery"
+                )
+
+            if extracted.avoid_keywords:
+                merged_avoid = sorted(
+                    {*state.constraints.rejected_keywords, *extracted.avoid_keywords}
+                )
+                state.constraints.rejected_keywords = merged_avoid
+                # Clear last_search_query if the user just got bored of it.
+                if state.constraints.last_search_query in merged_avoid:
+                    state.constraints.last_search_query = None
+
+            if extracted.rejects_previous and state.constraints.last_recommendations:
+                existing_rej = set(state.constraints.rejected_dish_ids)
+                for item in state.constraints.last_recommendations:
+                    existing_rej.add(item.dish_id)
+                state.constraints.rejected_dish_ids = list(existing_rej)[-60:]
+
+            cheaper_budget = self._compute_cheaper_budget(
+                state.constraints,
+                wants_cheaper=extracted.wants_cheaper,
+                explicit_budget=payload.max_price or extracted.budget,
+            )
+
+            # 6. Merge structured request fields + user text extraction monotonically.
+            # Explicit city in message always wins over ambient header city.
+            state.constraints = merge_constraints(
+                state.constraints,
+                city=extracted.city or payload.city,
+                delivery_address=payload.delivery_address,
+                diet_type=requested_diet,
+                excluded_allergens=canonicalize_allergens(
+                    [*payload.excluded_allergens, *extracted.excluded_allergens]
+                ),
+                cuisine=extracted.cuisine,
+                min_spice_level=extracted.min_spice_level,
+                max_spice_level=extracted.max_spice_level,
+                budget=cheaper_budget,
+                quantity=extracted.quantity,
+                selected_restaurant_id=extracted.restaurant_id,
+                selected_dish_id=extracted.dish_id,
+                allow_diet_relaxation=allow_temp_diet_relax,
+            )
+            if extracted.mood:
+                state.constraints.food_mood = extracted.mood
+            if extracted.search_query:
+                state.constraints.last_search_query = extracted.search_query
+            elif extracted.cuisine and not extracted.search_query:
+                state.constraints.last_search_query = None
+
+            # Sync executor defaults so every MCP tool call inherits authoritative constraints.
+            ctx.default_diet_type = state.constraints.diet_type
+            ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+
+            # Record user turn before planning.
+            state.add_message("user", payload.message)
+
+            # If we need saved-profile diet override confirmation, ask warmly right away.
+            if diet_prompt_needed is not None:
+                wanted = extracted.search_query or "something different"
+                diet_label = (
+                    "vegetarian" if diet_prompt_needed == "veg" else diet_prompt_needed
+                )
+                msg = (
+                    f"{wanted.capitalize()} sounds delicious! 😊 You currently have "
+                    f"{diet_label} saved as your dietary preference. Would you like me "
+                    f"to temporarily switch to non-veg for this conversation, or should I find "
+                    f"you a great {diet_label} option instead?"
+                )
+                qs = [
+                    "Yes, switch for this order",
+                    f"No, keep it {diet_label}",
+                ]
+                state.add_message("assistant", msg)
+                state.constraints.last_pending_questions = qs
+                cart_summary = self._fetch_cart_summary(tool_trace)
+                has_provider = bool(self.provider and self.provider.is_available())
+                return self._build_response(
+                    conversation_id=conversation_id,
+                    session_id=session_id,
+                    mode="agent" if has_provider else "deterministic_fallback",
+                    agent_ready=has_provider,
+                    assistant_message=msg,
+                    recommendations=[],
+                    clarifying_questions=qs,
+                    safety_notes=self._append_active_constraint_notes(
+                        safety_notes, state.constraints
+                    ),
+                    cart=cart_summary,
+                    order_preview=None,
+                    requires_confirmation=state.constraints.awaiting_confirmation,
+                    tool_trace=tool_trace,
+                    constraints=state.constraints,
+                )
+
             return self._handle_message_inner(
                 payload,
                 session_id=session_id,
@@ -187,10 +494,93 @@ class TwiggyAgentOrchestrator:
                 state=state,
                 extracted=extracted,
                 ctx=ctx,
+                tool_trace=tool_trace,
+                safety_notes=safety_notes,
             )
         finally:
             ctx.default_diet_type = orig_ctx_diet
             ctx.default_excluded_allergens = orig_ctx_allergens
+
+    def _handle_pending_diet_override(
+        self,
+        constraints: ConversationConstraints,
+        extracted: ExtractedConstraints,
+        message: str,
+        safety_notes: list[str],
+    ) -> tuple[str, list[DishRead], list[str]] | None:
+        if not constraints.pending_diet_override:
+            return None
+        target = constraints.pending_diet_override
+        if extracted.is_yes:
+            constraints.profile_diet_override_confirmed = True
+            constraints.diet_type = target
+            constraints.pending_diet_override = None
+            safety_notes.append(
+                f"Customer confirmed temporary dietary override to '{target}' for this chat "
+                "(allergen exclusions remain enforced; saved profile is unchanged)."
+            )
+            recs = self._search_diverse_dishes(
+                constraints,
+                search_query=constraints.last_search_query,
+                sort_by="rating",
+                tool_trace=[],
+            )
+            if recs:
+                constraints.last_recommendations = [_dish_to_shortlist_item(d) for d in recs]
+                return (
+                    f"Got it — I've switched this conversation to {target} (your saved profile "
+                    "and allergen exclusions stay untouched). Here are my top picks for you!",
+                    recs,
+                    [],
+                )
+            return (
+                f"Got it — I've switched this conversation to {target} (your saved profile "
+                "and allergen exclusions stay untouched). What dish are you craving?",
+                [],
+                ["Find me biryani", "Show me spicy options"],
+            )
+        if extracted.is_no:
+            kept = constraints.profile_diet_type or constraints.diet_type or "veg"
+            constraints.diet_type = kept
+            constraints.pending_diet_override = None
+            recs = self._search_diverse_dishes(
+                constraints,
+                search_query="biryani" if "biryani" in message.lower() else None,
+                sort_by="rating",
+                tool_trace=[],
+            )
+            if recs:
+                constraints.last_recommendations = [_dish_to_shortlist_item(d) for d in recs]
+            return (
+                f"No problem at all — I'll keep your {kept} preference! "
+                "Here are some tasty options that match it.",
+                recs,
+                [],
+            )
+        return None
+
+    @staticmethod
+    def _compute_cheaper_budget(
+        constraints: ConversationConstraints,
+        *,
+        wants_cheaper: bool,
+        explicit_budget: int | None,
+    ) -> int | None:
+        if explicit_budget is not None and explicit_budget > 0:
+            return explicit_budget
+        if not wants_cheaper:
+            return None
+        if constraints.last_recommendations:
+            prices = sorted(item.price for item in constraints.last_recommendations)
+            cheapest = prices[0]
+            highest = prices[-1]
+            # Target below the highest shown option (or ~15% under cheapest if clustered).
+            if highest > cheapest + 25:
+                return max(50, int((cheapest + highest) / 2) - 1)
+            return max(50, int(cheapest * 0.85))
+        if constraints.budget:
+            return max(50, int(constraints.budget * 0.75))
+        return 250
 
     def _handle_message_inner(
         self,
@@ -199,33 +589,21 @@ class TwiggyAgentOrchestrator:
         session_id: str,
         conversation_id: str,
         state: Any,
-        extracted: Any,
+        extracted: ExtractedConstraints,
         ctx: Any,
+        tool_trace: list[str],
+        safety_notes: list[str],
     ) -> ChatResponse:
-
-        # Record user turn before planning.
-        state.add_message("user", payload.message)
-
+        constraints: ConversationConstraints = state.constraints
         mode = "deterministic_fallback"
         agent_ready = False
-        safety_notes: list[str] = [
-            "All dietary, allergen, cart, and order checks are enforced by backend services."
-        ]
-        if state.constraints.diet_type:
-            safety_notes.append(f"Active diet constraint: {state.constraints.diet_type}.")
-        if state.constraints.excluded_allergens:
-            safety_notes.append(
-                f"Active excluded allergens: {', '.join(state.constraints.excluded_allergens)}."
-            )
-        if state.constraints.budget:
-            safety_notes.append(f"Active budget limit: INR {state.constraints.budget}.")
 
         plan: AgentPlan | None = None
         if self.provider is not None and self.provider.is_available():
             try:
                 plan = self.provider.plan_turn(
                     user_message=payload.message,
-                    constraints_snapshot=state.constraints.to_public_dict(),
+                    constraints_snapshot=constraints.to_llm_context_dict(),
                     history=[{"role": m.role, "content": m.content} for m in state.history[:-1]],
                     max_tool_calls=self.max_tool_calls,
                 )
@@ -242,22 +620,35 @@ class TwiggyAgentOrchestrator:
                 "LLM provider is not configured; using safe deterministic fallback."
             )
 
-        tool_trace: list[str] = []
         recommendations: list[DishRead] = []
         clarifying_questions: list[str] = []
         order_preview: OrderPreviewResponse | None = None
         assistant_message = ""
         requires_confirmation = False
+        referenced_shortlist: list[ShortlistItem] = []
+        order_confirmed_ok = False
+        intent = plan.intent if plan is not None else "search"
+
+        # Resolve ordinal references from user text or LLM plan (e.g., "the second one").
+        ref_indices = list(extracted.referenced_indices)
+        if plan is not None and not ref_indices and plan.extracted_constraints.referenced_indices:
+            ref_indices = list(plan.extracted_constraints.referenced_indices)
+        if ref_indices and constraints.last_recommendations:
+            referenced_shortlist = _resolve_referenced_items(
+                constraints.last_recommendations,
+                ref_indices,
+            )
 
         if plan is not None:
-            # Monotonically merge any extra valid constraints extracted by the LLM.
-            # Notice: delivery_address is NEVER accepted from LLM plan output alone!
             llm_c = plan.extracted_constraints
-            state.constraints = merge_constraints(
-                state.constraints,
+            # Merge ONLY safe LLM-extracted fields (never relax diet via LLM alone,
+            # never accept delivery_address from LLM output, and only trust allergen
+            # exclusions that come from the user's message/profile/payload so the LLM
+            # cannot invent allergies from dish metadata!).
+            constraints = merge_constraints(
+                constraints,
                 city=llm_c.city,
                 diet_type=llm_c.diet_type,
-                excluded_allergens=llm_c.excluded_allergens,
                 cuisine=llm_c.cuisine,
                 budget=llm_c.budget,
                 quantity=llm_c.quantity,
@@ -266,183 +657,295 @@ class TwiggyAgentOrchestrator:
                 selected_restaurant_id=llm_c.selected_restaurant_id,
                 selected_dish_id=llm_c.selected_dish_id,
             )
-            ctx.default_diet_type = state.constraints.diet_type
-            ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+            if llm_c.mood and not constraints.food_mood:
+                constraints.food_mood = llm_c.mood
+            if llm_c.avoid_keywords:
+                constraints.rejected_keywords = sorted(
+                    {*constraints.rejected_keywords, *[k.lower() for k in llm_c.avoid_keywords]}
+                )
+            if llm_c.reject_previous and constraints.last_recommendations:
+                rej = set(constraints.rejected_dish_ids)
+                for item in constraints.last_recommendations:
+                    rej.add(item.dish_id)
+                constraints.rejected_dish_ids = list(rej)[-60:]
+            if llm_c.price_adjustment == "cheaper" and not extracted.wants_cheaper:
+                cheaper = self._compute_cheaper_budget(
+                    constraints, wants_cheaper=True, explicit_budget=None
+                )
+                if cheaper:
+                    constraints.budget = cheaper
+            state.constraints = constraints
+            ctx.default_diet_type = constraints.diet_type
+            ctx.default_excluded_allergens = list(constraints.excluded_allergens)
 
             clarifying_questions = list(plan.clarifying_questions)
             assistant_message = plan.assistant_message.strip()
 
-            # Execute planned tool calls with strict allowlist & safety guards.
-            order_confirmed_ok = False
-            for call in plan.tool_calls[: self.max_tool_calls]:
-                if call.name not in _APPROVED_TOOLS:
-                    safety_notes.append(f"Blocked unapproved tool call '{call.name}'.")
-                    continue
-
-                safe_args = self._enforce_tool_arguments(
-                    call.name,
-                    dict(call.arguments),
-                    state.constraints,
-                    search_query=extracted.search_query,
-                    user_explicit_confirm=extracted.explicit_confirm,
-                    user_explicit_hv_confirm=extracted.explicit_high_value_confirm,
+            # Short-circuit: inspect / compare dishes from the existing verified shortlist.
+            # Pass ONLY the backend-resolved referenced_dishes (no prior prose history!) so
+            # the LLM can never reinterpret ordinal references or mention a different dish.
+            if referenced_shortlist and not extracted.explicit_confirm:
+                is_compare = extracted.wants_compare or len(referenced_shortlist) > 1
+                recommendations = self._load_dishes_by_ids(
+                    [item.dish_id for item in referenced_shortlist],
+                    tool_trace,
+                    restaurant_ids=[item.restaurant_id for item in referenced_shortlist],
                 )
-
-                # Hard block confirm_order unless USER text explicitly confirmed.
-                if call.name == "confirm_order":
-                    if not extracted.explicit_confirm:
-                        safety_notes.append(
-                            "Blocked confirm_order: explicit customer confirmation is required."
-                        )
-                        requires_confirmation = True
-                        continue
-                    if (
-                        state.constraints.awaiting_high_value_confirmation
-                        and not extracted.explicit_high_value_confirm
-                    ):
-                        safety_notes.append(
-                            "Blocked confirm_order: order exceeds INR 2,000 and requires "
-                            "additional explicit high-value confirmation."
-                        )
-                        requires_confirmation = True
-                        continue
-
-                result = self.executor.execute_tool(call.name, safe_args)
-                tool_trace.append(call.name)
-
-                if not result.get("ok"):
-                    safety_notes.append(f"Tool '{call.name}' rejected: {result.get('error')}")
-                    if result.get("code") == "high_value_confirmation_required":
-                        state.constraints.awaiting_high_value_confirmation = True
-                        requires_confirmation = True
-                    continue
-
-                if call.name in ("search_dishes", "get_menu"):
-                    recommendations = [DishRead.model_validate(d) for d in result.get("items", [])]
-                elif call.name == "preview_order":
-                    preview = OrderPreviewResponse.model_validate(result["preview"])
-                    order_preview = preview
-                    state.constraints.pending_order_id = str(preview.order.id)
-                    state.constraints.pending_confirmation_token = preview.confirmation_token
-                    state.constraints.awaiting_confirmation = True
-                    state.constraints.awaiting_high_value_confirmation = (
-                        preview.requires_high_value_confirmation
+                assistant_message = self._compose_grounded_reply(
+                    user_message=payload.message,
+                    intent="compare" if is_compare else "inspect_dish",
+                    constraints=constraints,
+                    recommendations=[],
+                    referenced_dishes=[
+                        item.to_public_dict(i)
+                        for i, item in enumerate(referenced_shortlist, start=1)
+                    ],
+                    history=[],
+                    order_confirmed=False,
+                    fallback_text=self._build_reference_reply(
+                        referenced_shortlist,
+                        compare=is_compare,
+                    ),
+                )
+            # Short-circuit: polite non-food chitchat.
+            elif intent == "chitchat" and not extracted.search_query and not extracted.cuisine:
+                if not assistant_message:
+                    assistant_message = (
+                        "I'm best at helping you discover great food! "
+                        "Whenever hunger strikes, tell me what you're craving, your budget, "
+                        "or any dietary preferences and I'll find something tasty."
                     )
-                    requires_confirmation = True
-                elif call.name == "confirm_order":
-                    order_data = result["order"]
-                    state.constraints.last_order_id = str(order_data["id"])
-                    state.constraints.last_order_status = str(order_data["status"])
-                    state.constraints.pending_order_id = None
-                    state.constraints.pending_confirmation_token = None
-                    state.constraints.awaiting_confirmation = False
-                    state.constraints.awaiting_high_value_confirmation = False
-                    order_confirmed_ok = order_data.get("status") == "confirmed"
+            else:
+                # Execute planned tool calls with strict allowlist & safety guards.
+                for call in plan.tool_calls[: self.max_tool_calls]:
+                    if call.name not in _APPROVED_TOOLS:
+                        safety_notes.append(f"Blocked unapproved tool call '{call.name}'.")
+                        continue
 
-            # Never tell a customer an order was placed unless backend confirm_order succeeded.
-            lowered_reply = assistant_message.lower()
-            if not order_confirmed_ok and (
-                "order placed" in lowered_reply
-                or "order confirmed" in lowered_reply
-                or "placed your order" in lowered_reply
-                or "order has been confirmed" in lowered_reply
-            ):
-                assistant_message = (
-                    "Your order has NOT been placed yet. Please review the preview and "
-                    "explicitly confirm before placing the order."
+                    safe_args = self._enforce_tool_arguments(
+                        call.name,
+                        dict(call.arguments),
+                        constraints,
+                        search_query=extracted.search_query,
+                        user_explicit_confirm=extracted.explicit_confirm,
+                        user_explicit_hv_confirm=extracted.explicit_high_value_confirm,
+                    )
+
+                    if call.name == "confirm_order":
+                        if not extracted.explicit_confirm:
+                            safety_notes.append(
+                                "Blocked confirm_order: explicit customer confirmation is required."
+                            )
+                            requires_confirmation = True
+                            continue
+                        if (
+                            constraints.awaiting_high_value_confirmation
+                            and not extracted.explicit_high_value_confirm
+                        ):
+                            safety_notes.append(
+                                "Blocked confirm_order: order exceeds INR 2,000 and requires "
+                                "additional explicit high-value confirmation."
+                            )
+                            requires_confirmation = True
+                            continue
+
+                    # Honor caller/LLM explicit limit <= 5 while fetching a larger pool
+                    # for diversity & rejection filtering.
+                    requested_limit = safe_args.get("limit")
+                    output_limit = (
+                        requested_limit
+                        if isinstance(requested_limit, int) and 1 <= requested_limit <= 5
+                        else 5
+                    )
+                    if call.name == "search_dishes":
+                        safe_args["limit"] = 30
+                        if extracted.wants_cheaper or llm_c.price_adjustment == "cheaper":
+                            safe_args["sort_by"] = "price_asc"
+
+                    result = self.executor.execute_tool(call.name, safe_args)
+                    tool_trace.append(call.name)
+
+                    if not result.get("ok"):
+                        safety_notes.append(f"Tool '{call.name}' rejected: {result.get('error')}")
+                        if result.get("code") == "high_value_confirmation_required":
+                            constraints.awaiting_high_value_confirmation = True
+                            requires_confirmation = True
+                        continue
+
+                    if call.name in ("search_dishes", "get_menu"):
+                        pool = [DishRead.model_validate(d) for d in result.get("items", [])]
+                        recommendations = _select_diverse_dishes(
+                            pool,
+                            rejected_ids=set(constraints.rejected_dish_ids),
+                            rejected_keywords=constraints.rejected_keywords,
+                            limit=output_limit,
+                        )
+                    elif call.name == "preview_order":
+                        preview = OrderPreviewResponse.model_validate(result["preview"])
+                        order_preview = preview
+                        constraints.pending_order_id = str(preview.order.id)
+                        constraints.pending_confirmation_token = preview.confirmation_token
+                        constraints.awaiting_confirmation = True
+                        constraints.awaiting_high_value_confirmation = (
+                            preview.requires_high_value_confirmation
+                        )
+                        requires_confirmation = True
+                    elif call.name == "confirm_order":
+                        order_data = result["order"]
+                        constraints.last_order_id = str(order_data["id"])
+                        constraints.last_order_status = str(order_data["status"])
+                        constraints.pending_order_id = None
+                        constraints.pending_confirmation_token = None
+                        constraints.awaiting_confirmation = False
+                        constraints.awaiting_high_value_confirmation = False
+                        order_confirmed_ok = order_data.get("status") == "confirmed"
+
+                # If user asked for a cuisine category (e.g., "desserts", "healthy") with no
+                # literal dish query, enrich via search_restaurants -> search_dishes!
+                effective_cuisine = extracted.cuisine or llm_c.cuisine
+                if (
+                    effective_cuisine
+                    and not extracted.search_query
+                    and not order_preview
+                    and not order_confirmed_ok
+                ):
+                    cuisine_recs = self._search_by_cuisine(
+                        constraints,
+                        cuisine=effective_cuisine,
+                        sort_by="price_asc" if extracted.wants_cheaper else "rating",
+                        tool_trace=tool_trace,
+                    )
+                    if cuisine_recs:
+                        recommendations = cuisine_recs
+
+                # Safety net: if LLM omitted search_dishes (or returned 0 matches for a non-empty
+                # food request without a cart/order action), run deterministic diverse MCP search.
+                did_non_search_action = (
+                    order_confirmed_ok
+                    or order_preview is not None
+                    or any(
+                        t in ("add_to_cart", "update_cart", "remove_from_cart")
+                        for t in tool_trace
+                    )
                 )
+                if (
+                    not recommendations
+                    and not did_non_search_action
+                    and not extracted.is_ambiguous
+                    and "search_dishes" not in tool_trace
+                    and not (constraints.awaiting_confirmation and extracted.explicit_confirm)
+                ):
+                    (
+                        fallback_msg,
+                        recommendations,
+                        fallback_qs,
+                        fallback_confirm,
+                    ) = self._run_deterministic_fallback(
+                        constraints,
+                        extracted=extracted,
+                        tool_trace=tool_trace,
+                        safety_notes=safety_notes,
+                    )
+                    assistant_message = fallback_msg
+                    clarifying_questions = fallback_qs
+                    requires_confirmation = requires_confirmation or fallback_confirm
 
-            # If the LLM did not call search_dishes (e.g., returned empty tool_calls) and
-            # did not perform a cart/order action, run deterministic MCP search so users
-            # always receive grounded dish options or a clear empty-result explanation.
-            did_non_search_action = (
-                order_confirmed_ok
-                or order_preview is not None
-                or any(t in ("add_to_cart", "update_cart", "remove_from_cart") for t in tool_trace)
-            )
-            if (
-                not recommendations
-                and not did_non_search_action
-                and not extracted.is_ambiguous
-                and "search_dishes" not in tool_trace
-                and not (state.constraints.awaiting_confirmation and extracted.explicit_confirm)
-            ):
+                # Never claim an order was placed unless backend confirm_order succeeded.
+                lowered_reply = assistant_message.lower()
+                if not order_confirmed_ok and (
+                    "order placed" in lowered_reply
+                    or "order confirmed" in lowered_reply
+                    or "placed your order" in lowered_reply
+                    or "order has been confirmed" in lowered_reply
+                ):
+                    assistant_message = (
+                        "Your order has NOT been placed yet. Please review the preview and "
+                        "explicitly confirm before placing the order."
+                    )
+                elif not recommendations and not did_non_search_action:
+                    assistant_message = self._compose_grounded_reply(
+                        user_message=payload.message,
+                        intent=intent,
+                        constraints=constraints,
+                        recommendations=[],
+                        referenced_dishes=[],
+                        history=state.history[:-1],
+                        order_confirmed=False,
+                        fallback_text=self._build_no_match_message(
+                            constraints, extracted.search_query
+                        ),
+                    )
+                    if not clarifying_questions:
+                        clarifying_questions = self._build_smart_questions(
+                            constraints, zero_match=True
+                        )
+                elif recommendations and not order_preview and not order_confirmed_ok:
+                    default_reply = self._build_natural_recommendation_reply(
+                        recommendations, constraints, extracted
+                    )
+                    assistant_message = self._compose_grounded_reply(
+                        user_message=payload.message,
+                        intent=intent,
+                        constraints=constraints,
+                        recommendations=recommendations,
+                        referenced_dishes=[],
+                        history=state.history[:-1],
+                        order_confirmed=False,
+                        fallback_text=default_reply,
+                    )
+                    # Only ask a clarifying question when genuinely helpful.
+                    if not clarifying_questions and not constraints.city:
+                        clarifying_questions = ["Which city should I check open kitchens in?"]
+                elif not assistant_message:
+                    if order_confirmed_ok:
+                        assistant_message = (
+                            f"Your order ({constraints.last_order_id}) has been confirmed! 🎉"
+                        )
+                    elif order_preview is not None:
+                        assistant_message = (
+                            "Your order preview is ready. Review the total and confirm when "
+                            "you'd like me to place it."
+                        )
+                    else:
+                        assistant_message = (
+                            "Tell me what you're in the mood for — spicy, light, sweet, "
+                            "or a specific dish — and I'll find the best matches!"
+                        )
+        else:
+            # Deterministic MCP-backed fallback (handles LLM unconfigured / invalid JSON / timeout).
+            if referenced_shortlist and not extracted.explicit_confirm:
+                recommendations = self._load_dishes_by_ids(
+                    [item.dish_id for item in referenced_shortlist], tool_trace
+                )
+                assistant_message = self._build_reference_reply(
+                    referenced_shortlist,
+                    compare=extracted.wants_compare or len(referenced_shortlist) > 1,
+                )
+            else:
                 (
-                    fallback_msg,
+                    assistant_message,
                     recommendations,
-                    fallback_questions,
-                    fallback_confirm,
+                    clarifying_questions,
+                    requires_confirmation,
                 ) = self._run_deterministic_fallback(
-                    state.constraints,
-                    extracted_ambiguous=False,
-                    search_query=extracted.search_query,
-                    explicit_confirm=extracted.explicit_confirm,
-                    explicit_hv_confirm=extracted.explicit_high_value_confirm,
+                    constraints,
+                    extracted=extracted,
                     tool_trace=tool_trace,
                     safety_notes=safety_notes,
                 )
-                assistant_message = fallback_msg
-                clarifying_questions = fallback_questions
-                requires_confirmation = requires_confirmation or fallback_confirm
-            elif (
-                not recommendations
-                and not did_non_search_action
-                and "search_dishes" in tool_trace
-            ):
-                assistant_message = self._build_no_match_message(
-                    state.constraints,
-                    extracted.search_query,
-                )
-                if not clarifying_questions:
-                    clarifying_questions = [
-                        "Would you like to relax your budget or try another city?"
-                    ]
 
-            if not assistant_message:
-                if order_confirmed_ok:
-                    assistant_message = (
-                        f"Your order ({state.constraints.last_order_id}) has been confirmed."
-                    )
-                elif order_preview is not None:
-                    assistant_message = (
-                        "Order preview created. Please confirm explicitly to place your order."
-                    )
-                elif recommendations:
-                    assistant_message = (
-                        f"Found {len(recommendations)} safe dish option(s) matching your rules."
-                    )
-                else:
-                    assistant_message = self._build_no_match_message(
-                        state.constraints,
-                        extracted.search_query,
-                    )
-        else:
-            # Safe deterministic MCP-backed fallback handler.
-            (
-                assistant_message,
-                recommendations,
-                clarifying_questions,
-                requires_confirmation,
-            ) = self._run_deterministic_fallback(
-                state.constraints,
-                extracted_ambiguous=extracted.is_ambiguous,
-                search_query=extracted.search_query,
-                explicit_confirm=extracted.explicit_confirm,
-                explicit_hv_confirm=extracted.explicit_high_value_confirm,
-                tool_trace=tool_trace,
-                safety_notes=safety_notes,
-            )
+        # Save the latest shortlist for follow-up references ("the second one", "compare 1 & 3").
+        if recommendations and not referenced_shortlist:
+            constraints.last_recommendations = [_dish_to_shortlist_item(d) for d in recommendations]
+        constraints.last_pending_questions = list(clarifying_questions[:3])
 
         # Always fetch validated cart state through MCP tool.
-        cart_res = self.executor.execute_tool("get_cart", {})
-        tool_trace.append("get_cart")
-        cart_summary: CartSummaryResponse | None = None
-        if cart_res.get("ok"):
-            cart_summary = CartSummaryResponse.model_validate(cart_res["summary"])
+        cart_summary = self._fetch_cart_summary(tool_trace)
 
+        assistant_message = strip_markdown_formatting(assistant_message)
         state.add_message("assistant", assistant_message)
 
-        return ChatResponse(
+        return self._build_response(
             conversation_id=conversation_id,
             session_id=session_id,
             mode=mode,
@@ -450,13 +953,199 @@ class TwiggyAgentOrchestrator:
             assistant_message=assistant_message,
             recommendations=recommendations,
             clarifying_questions=clarifying_questions,
-            safety_notes=safety_notes,
+            safety_notes=self._append_active_constraint_notes(safety_notes, constraints),
             cart=cart_summary,
             order_preview=order_preview,
-            requires_confirmation=requires_confirmation or state.constraints.awaiting_confirmation,
+            requires_confirmation=requires_confirmation or constraints.awaiting_confirmation,
             tool_trace=tool_trace,
-            active_constraints=state.constraints.to_public_dict(),
-            safety_disclaimer=DIETARY_SAFETY_DISCLAIMER,
+            constraints=constraints,
+        )
+
+    def _compose_grounded_reply(
+        self,
+        *,
+        user_message: str,
+        intent: str,
+        constraints: ConversationConstraints,
+        recommendations: list[DishRead],
+        referenced_dishes: list[dict[str, Any]],
+        history: list[Any],
+        order_confirmed: bool,
+        fallback_text: str,
+    ) -> str:
+        """Ask the LLM to compose a warm grounded reply if available; else use fallback_text."""
+        if self.provider is None or not self.provider.is_available():
+            return fallback_text
+        constraints_snap = constraints.to_llm_context_dict()
+        is_reference_intent = intent in ("inspect_dish", "compare") and bool(referenced_dishes)
+        if is_reference_intent:
+            # Strip full shortlist so the synthesizer sees ONLY the exact resolved dish(es).
+            constraints_snap.pop("last_recommendations", None)
+
+        synthesized = self.provider.synthesize_reply(
+            user_message=user_message,
+            intent=intent,
+            constraints_snapshot=constraints_snap,
+            verified_dishes=[]
+            if is_reference_intent
+            else [_dish_to_public_dict(d) for d in recommendations],
+            referenced_dishes=referenced_dishes,
+            history=[]
+            if is_reference_intent
+            else [{"role": m.role, "content": m.content} for m in history],
+            order_confirmed=order_confirmed,
+        )
+        if not synthesized:
+            return fallback_text
+        cleaned = strip_markdown_formatting(synthesized)
+        if not cleaned:
+            return fallback_text
+        # Never allow false order confirmation claims from synthesis either.
+        lowered = cleaned.lower()
+        if not order_confirmed and (
+            "order placed" in lowered
+            or "order confirmed" in lowered
+            or "placed your order" in lowered
+            or "order has been confirmed" in lowered
+        ):
+            return fallback_text
+        # Strict ordinal consistency guard: on inspect/compare turns, the reply MUST name
+        # every resolved referenced dish and MUST NOT mention any non-referenced shortlist dish.
+        if is_reference_intent:
+            ref_ids = {str(d["dish_id"]) for d in referenced_dishes}
+            ref_bases = {_normalize_base_dish_name(str(d["name"])) for d in referenced_dishes}
+            if not all(base in lowered for base in ref_bases):
+                return fallback_text
+            for other in constraints.last_recommendations:
+                if other.dish_id in ref_ids:
+                    continue
+                other_base = _normalize_base_dish_name(other.name)
+                if other_base and other_base not in ref_bases and other_base in lowered:
+                    return fallback_text
+        return cleaned
+
+    def _load_dishes_by_ids(
+        self,
+        dish_ids: Sequence[str],
+        tool_trace: list[str],
+        *,
+        restaurant_ids: Sequence[str] = (),
+    ) -> list[DishRead]:
+        """Resolve exact real dish rows by ID via get_menu (falling back to search_dishes)."""
+        if not dish_ids:
+            return []
+        by_id: dict[str, DishRead] = {}
+        for rid in dict.fromkeys(restaurant_ids):
+            menu_res = self.executor.execute_tool(
+                "get_menu",
+                {"restaurant_id": rid, "only_available": False},
+            )
+            tool_trace.append("get_menu")
+            if menu_res.get("ok"):
+                for d in menu_res.get("items", []):
+                    by_id[d["id"]] = DishRead.model_validate(d)
+        missing = [did for did in dish_ids if did not in by_id]
+        if missing:
+            res = self.executor.execute_tool(
+                "search_dishes",
+                {"only_open_restaurants": False, "limit": 100},
+            )
+            tool_trace.append("search_dishes")
+            if res.get("ok"):
+                for d in res.get("items", []):
+                    by_id.setdefault(d["id"], DishRead.model_validate(d))
+        return [by_id[did] for did in dish_ids if did in by_id]
+
+    def _search_by_cuisine(
+        self,
+        constraints: ConversationConstraints,
+        *,
+        cuisine: str,
+        sort_by: str,
+        tool_trace: list[str],
+    ) -> list[DishRead]:
+        """Find diverse safe dishes from open restaurants matching a cuisine category."""
+        rest_args: dict[str, Any] = {"cuisine": cuisine, "is_open": True, "limit": 8}
+        if constraints.city:
+            rest_args["city"] = constraints.city
+        rest_res = self.executor.execute_tool("search_restaurants", rest_args)
+        tool_trace.append("search_restaurants")
+        if not rest_res.get("ok") or not rest_res.get("items"):
+            return []
+
+        pool: list[DishRead] = []
+        for rest in rest_res["items"][:5]:
+            dish_args: dict[str, Any] = {
+                "restaurant_id": rest["id"],
+                "only_open_restaurants": True,
+                "sort_by": sort_by,
+                "limit": 12,
+            }
+            if constraints.diet_type:
+                dish_args["diet_type"] = constraints.diet_type
+            if constraints.excluded_allergens:
+                dish_args["excluded_allergens"] = constraints.excluded_allergens
+            if constraints.budget:
+                dish_args["max_price"] = constraints.budget
+            if constraints.min_spice_level is not None:
+                dish_args["min_spice_level"] = constraints.min_spice_level
+            if constraints.max_spice_level is not None:
+                dish_args["max_spice_level"] = constraints.max_spice_level
+            d_res = self.executor.execute_tool("search_dishes", dish_args)
+            tool_trace.append("search_dishes")
+            if d_res.get("ok"):
+                pool.extend(DishRead.model_validate(d) for d in d_res.get("items", []))
+
+        pool.sort(
+            key=lambda d: (d.price, -d.rating, d.id)
+            if sort_by == "price_asc"
+            else (-d.rating, d.price, d.id)
+        )
+        return _select_diverse_dishes(
+            pool,
+            rejected_ids=set(constraints.rejected_dish_ids),
+            rejected_keywords=constraints.rejected_keywords,
+            limit=5,
+        )
+
+    def _search_diverse_dishes(
+        self,
+        constraints: ConversationConstraints,
+        *,
+        search_query: str | None,
+        sort_by: str,
+        tool_trace: list[str],
+    ) -> list[DishRead]:
+        args: dict[str, Any] = {
+            "only_open_restaurants": True,
+            "sort_by": sort_by,
+            "limit": 30,
+        }
+        if constraints.city:
+            args["city"] = constraints.city
+        if constraints.diet_type:
+            args["diet_type"] = constraints.diet_type
+        if constraints.excluded_allergens:
+            args["excluded_allergens"] = constraints.excluded_allergens
+        if constraints.budget:
+            args["max_price"] = constraints.budget
+        if constraints.min_spice_level is not None:
+            args["min_spice_level"] = constraints.min_spice_level
+        if constraints.max_spice_level is not None:
+            args["max_spice_level"] = constraints.max_spice_level
+        if search_query:
+            args["query"] = search_query
+
+        res = self.executor.execute_tool("search_dishes", args)
+        tool_trace.append("search_dishes")
+        if not res.get("ok"):
+            return []
+        pool = [DishRead.model_validate(d) for d in res.get("items", [])]
+        return _select_diverse_dishes(
+            pool,
+            rejected_ids=set(constraints.rejected_dish_ids),
+            rejected_keywords=constraints.rejected_keywords,
+            limit=5,
         )
 
     def _enforce_tool_arguments(
@@ -483,14 +1172,13 @@ class TwiggyAgentOrchestrator:
                 requested_rank = _DIET_STRICTNESS.get(requested_diet, -1)
                 if requested_rank < active_rank:
                     args["diet_type"] = constraints.diet_type
-            existing_req = list(args.get("excluded_allergens") or [])
-            args["excluded_allergens"] = sorted(
-                {str(a).strip().lower() for a in [*existing_req, *constraints.excluded_allergens]}
+            existing_req = canonicalize_allergens(list(args.get("excluded_allergens") or []))
+            args["excluded_allergens"] = canonicalize_allergens(
+                [*existing_req, *constraints.excluded_allergens]
             )
 
         if tool_name == "search_dishes":
             args["only_open_restaurants"] = True
-            # Normalize common LLM argument aliases safely.
             if "budget" in args and "max_price" not in args:
                 args["max_price"] = args.pop("budget")
             else:
@@ -499,15 +1187,9 @@ class TwiggyAgentOrchestrator:
                 args["city"] = constraints.city
             if constraints.budget and not args.get("max_price"):
                 args["max_price"] = constraints.budget
-            if (
-                constraints.min_spice_level is not None
-                and args.get("min_spice_level") is None
-            ):
+            if constraints.min_spice_level is not None and args.get("min_spice_level") is None:
                 args["min_spice_level"] = constraints.min_spice_level
-            if (
-                constraints.max_spice_level is not None
-                and args.get("max_spice_level") is None
-            ):
+            if constraints.max_spice_level is not None and args.get("max_spice_level") is None:
                 args["max_spice_level"] = constraints.max_spice_level
             sanitized_query = _sanitize_search_query(args.get("query"), search_query)
             if sanitized_query:
@@ -515,14 +1197,13 @@ class TwiggyAgentOrchestrator:
             else:
                 args.pop("query", None)
             raw_limit = args.get("limit")
-            if not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 10:
+            if not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 30:
                 args["limit"] = 5
 
         if tool_name in ("add_to_cart", "update_cart", "preview_order") and constraints.budget:
             args["budget_limit"] = constraints.budget
 
         if tool_name == "preview_order" and constraints.delivery_address:
-            # Customer's explicit delivery address wins over any LLM-supplied override.
             args["delivery_address"] = constraints.delivery_address
 
         if tool_name == "confirm_order":
@@ -541,17 +1222,14 @@ class TwiggyAgentOrchestrator:
         self,
         constraints: ConversationConstraints,
         *,
-        extracted_ambiguous: bool,
-        search_query: str | None,
-        explicit_confirm: bool,
-        explicit_hv_confirm: bool,
+        extracted: ExtractedConstraints,
         tool_trace: list[str],
         safety_notes: list[str],
     ) -> tuple[str, list[DishRead], list[str], bool]:
-        if constraints.awaiting_confirmation and explicit_confirm:
+        if constraints.awaiting_confirmation and extracted.explicit_confirm:
             if (
                 constraints.awaiting_high_value_confirmation
-                and not explicit_hv_confirm
+                and not extracted.explicit_high_value_confirm
             ):
                 return (
                     "This order exceeds INR 2,000. Please confirm explicitly that you approve "
@@ -568,7 +1246,7 @@ class TwiggyAgentOrchestrator:
                         "confirmation_token": constraints.pending_confirmation_token,
                         "idempotency_key": f"chat-confirm-{constraints.pending_order_id}",
                         "user_confirmed": True,
-                        "high_value_confirmed": explicit_hv_confirm,
+                        "high_value_confirmed": extracted.explicit_high_value_confirm,
                         "delivery_address": constraints.delivery_address,
                         "diet_type": constraints.diet_type,
                         "excluded_allergens": constraints.excluded_allergens,
@@ -584,7 +1262,7 @@ class TwiggyAgentOrchestrator:
                     constraints.awaiting_confirmation = False
                     constraints.awaiting_high_value_confirmation = False
                     return (
-                        f"Your order ({order_data['order_number']}) has been confirmed.",
+                        f"Your order ({order_data['order_number']}) is confirmed! 🎉",
                         [],
                         [],
                         False,
@@ -597,44 +1275,40 @@ class TwiggyAgentOrchestrator:
                     True,
                 )
 
-        if extracted_ambiguous:
-            questions = ["Which city are you ordering in?"]
+        if extracted.is_ambiguous and not extracted.wants_surprise:
+            questions: list[str] = []
+            if not constraints.city:
+                questions.append("Which city are you ordering in?")
             if not constraints.diet_type:
-                questions.append(
-                    "Any dietary preference (veg, jain, egg, nonveg) or allergens to avoid?"
-                )
+                questions.append("Veg, Jain, egg, or non-veg?")
             if not constraints.budget:
-                questions.append("What is your budget per order?")
+                questions.append("Any budget in mind?")
+            if not questions:
+                questions.append("Spicy, comforting, light, or something sweet?")
             return (
-                "Could you share a bit more detail so I can find safe options for you?",
+                "Let's find something great for you! What kind of mood are you in — "
+                "spicy, comforting, light, or a little sweet?",
                 [],
                 questions,
                 False,
             )
 
-        args: dict[str, Any] = {
-            "only_open_restaurants": True,
-            "sort_by": "rating",
-            "limit": 5,
-        }
-        if constraints.city:
-            args["city"] = constraints.city
-        if constraints.diet_type:
-            args["diet_type"] = constraints.diet_type
-        if constraints.excluded_allergens:
-            args["excluded_allergens"] = constraints.excluded_allergens
-        if constraints.budget:
-            args["max_price"] = constraints.budget
-        if constraints.min_spice_level is not None:
-            args["min_spice_level"] = constraints.min_spice_level
-        if constraints.max_spice_level is not None:
-            args["max_spice_level"] = constraints.max_spice_level
-        if search_query:
-            args["query"] = search_query
-
-        res = self.executor.execute_tool("search_dishes", args)
-        tool_trace.append("search_dishes")
-        recs = [DishRead.model_validate(d) for d in res.get("items", [])] if res.get("ok") else []
+        sort_by = "price_asc" if extracted.wants_cheaper else "rating"
+        recs: list[DishRead] = []
+        if extracted.cuisine and not extracted.search_query:
+            recs = self._search_by_cuisine(
+                constraints,
+                cuisine=extracted.cuisine,
+                sort_by=sort_by,
+                tool_trace=tool_trace,
+            )
+        if not recs:
+            recs = self._search_diverse_dishes(
+                constraints,
+                search_query=extracted.search_query,
+                sort_by=sort_by,
+                tool_trace=tool_trace,
+            )
 
         questions = []
         if not constraints.city:
@@ -642,16 +1316,93 @@ class TwiggyAgentOrchestrator:
 
         if not recs:
             return (
-                self._build_no_match_message(constraints, search_query),
+                self._build_no_match_message(constraints, extracted.search_query),
                 [],
-                questions or ["Would you like to adjust your budget or dish preference?"],
+                questions or self._build_smart_questions(constraints, zero_match=True),
                 False,
             )
+
         return (
-            f"Showing {len(recs)} safe dish(es) from open restaurants matching your active rules.",
+            self._build_natural_recommendation_reply(recs, constraints, extracted),
             recs,
             questions,
             False,
+        )
+
+    @staticmethod
+    def _build_natural_recommendation_reply(
+        recs: Sequence[DishRead],
+        constraints: ConversationConstraints,
+        extracted: ExtractedConstraints,
+    ) -> str:
+        reasons: list[str] = []
+        if constraints.diet_type == "jain":
+            reasons.append("Jain-friendly")
+        elif constraints.diet_type == "veg":
+            reasons.append("vegetarian")
+        elif constraints.diet_type == "egg":
+            reasons.append("egg/veg-friendly")
+        if constraints.excluded_allergens:
+            reasons.append(f"{', '.join(constraints.excluded_allergens)}-free")
+        if constraints.min_spice_level is not None and constraints.min_spice_level >= 3:
+            reasons.append("spicy")
+        elif constraints.max_spice_level is not None and constraints.max_spice_level <= 2:
+            reasons.append("mild")
+        if constraints.budget:
+            reasons.append(f"within your ₹{constraints.budget} budget")
+        if constraints.city:
+            reasons.append(f"available in {constraints.city}")
+
+        count = len(recs)
+        label = "option" if count == 1 else "options"
+        if extracted.wants_cheaper:
+            opener = f"Found {count} more affordable {label}"
+        elif extracted.rejects_previous:
+            opener = f"No worries — here are {count} fresh {label}"
+        elif extracted.wants_surprise:
+            opener = f"Here are {count} standout picks to surprise you"
+        else:
+            opener = f"Here are {count} great {label} I picked for you"
+
+        if reasons:
+            return f"{opener} — {', '.join(reasons)}."
+        return (
+            f"{opener} from open kitchens right now. "
+            "Want to narrow down by spice, budget, or cuisine?"
+        )
+
+    @staticmethod
+    def _build_reference_reply(items: Sequence[ShortlistItem], *, compare: bool) -> str:
+        if not items:
+            return "I don't have a recent shortlist to reference yet — tell me what you're craving!"
+        if compare and len(items) >= 2:
+            lines = ["Here's how they compare:"]
+            for item in items:
+                jain_tag = " · Jain-friendly" if item.jain_friendly else ""
+                allergen_tag = (
+                    f" · contains {', '.join(item.allergens)}" if item.allergens else ""
+                )
+                lines.append(
+                    f"• {item.name} — ₹{item.price}, {item.veg_type}{jain_tag}, "
+                    f"spice {item.spice_level}/5, {item.prep_minutes}m, "
+                    f"{item.rating:.1f}★{allergen_tag}"
+                )
+            cheapest = min(items, key=lambda x: x.price)
+            highest = max(items, key=lambda x: x.rating)
+            lines.append(
+                f"Best value: {cheapest.name} (₹{cheapest.price}) · "
+                f"Highest rated: {highest.name} ({highest.rating:.1f}★)."
+            )
+            return "\n".join(lines)
+        item = items[0]
+        jain_tag = ", Jain-friendly" if item.jain_friendly else ""
+        allergen_note = (
+            f" Declared allergens: {', '.join(item.allergens)}." if item.allergens else ""
+        )
+        return (
+            f"That's {item.name} — ₹{item.price} ({item.veg_type}{jain_tag}), "
+            f"spice level {item.spice_level}/5, ready in about {item.prep_minutes} mins, "
+            f"rated {item.rating:.1f}★.{allergen_note} Would you like to add it to your cart?"
         )
 
     @staticmethod
@@ -661,21 +1412,95 @@ class TwiggyAgentOrchestrator:
     ) -> str:
         active: list[str] = []
         if search_query:
-            active.append(f"dish '{search_query}'")
+            active.append(f"'{search_query}'")
         if constraints.city:
-            active.append(f"city {constraints.city}")
+            active.append(f"in {constraints.city}")
         if constraints.diet_type:
-            active.append(f"diet {constraints.diet_type}")
+            active.append(f"{constraints.diet_type}")
         if constraints.excluded_allergens:
-            active.append(f"excluding {', '.join(constraints.excluded_allergens)}")
+            active.append(f"without {', '.join(constraints.excluded_allergens)}")
         if constraints.budget:
-            active.append(f"budget <= INR {constraints.budget}")
+            active.append(f"under ₹{constraints.budget}")
         if constraints.min_spice_level is not None:
-            active.append(f"spice >= {constraints.min_spice_level}")
+            active.append(f"spice ≥ {constraints.min_spice_level}")
         if constraints.max_spice_level is not None:
-            active.append(f"spice <= {constraints.max_spice_level}")
-        summary = f" ({', '.join(active)})" if active else ""
+            active.append(f"spice ≤ {constraints.max_spice_level}")
+        detail = f" matching {', '.join(active)}" if active else ""
         return (
-            f"No safe dishes matched all of your active constraints{summary}. "
-            "Try relaxing your budget, changing the dish keyword, or selecting another city."
+            f"I couldn't find any open-kitchen dishes{detail}. "
+            "I kept all your preferences intact — want to try a slightly higher budget, "
+            "another city, or a different dish?"
+        )
+
+    @staticmethod
+    def _build_smart_questions(
+        constraints: ConversationConstraints,
+        *,
+        zero_match: bool = False,
+    ) -> list[str]:
+        if zero_match:
+            qs = []
+            if constraints.budget:
+                qs.append(f"Try under ₹{constraints.budget + 150}")
+            if constraints.city:
+                qs.append("Show options in Hyderabad")
+            qs.append("Surprise me instead")
+            return qs[:3]
+        return []
+
+    @staticmethod
+    def _append_active_constraint_notes(
+        safety_notes: list[str],
+        constraints: ConversationConstraints,
+    ) -> list[str]:
+        notes = list(safety_notes)
+        if constraints.diet_type:
+            notes.append(f"Active diet constraint: {constraints.diet_type}.")
+        if constraints.excluded_allergens:
+            notes.append(
+                f"Active excluded allergens: {', '.join(constraints.excluded_allergens)}."
+            )
+        if constraints.budget:
+            notes.append(f"Active budget limit: INR {constraints.budget}.")
+        return notes
+
+    def _fetch_cart_summary(self, tool_trace: list[str]) -> CartSummaryResponse | None:
+        cart_res = self.executor.execute_tool("get_cart", {})
+        tool_trace.append("get_cart")
+        if cart_res.get("ok"):
+            return CartSummaryResponse.model_validate(cart_res["summary"])
+        return None
+
+    @staticmethod
+    def _build_response(
+        *,
+        conversation_id: str,
+        session_id: str,
+        mode: str,
+        agent_ready: bool,
+        assistant_message: str,
+        recommendations: list[DishRead],
+        clarifying_questions: list[str],
+        safety_notes: list[str],
+        cart: CartSummaryResponse | None,
+        order_preview: OrderPreviewResponse | None,
+        requires_confirmation: bool,
+        tool_trace: list[str],
+        constraints: ConversationConstraints,
+    ) -> ChatResponse:
+        return ChatResponse(
+            conversation_id=conversation_id,
+            session_id=session_id,
+            mode=mode,
+            agent_ready=agent_ready,
+            assistant_message=assistant_message,
+            recommendations=recommendations,
+            clarifying_questions=clarifying_questions,
+            safety_notes=safety_notes,
+            cart=cart,
+            order_preview=order_preview,
+            requires_confirmation=requires_confirmation,
+            tool_trace=tool_trace,
+            active_constraints=constraints.to_public_dict(),
+            safety_disclaimer=DIETARY_SAFETY_DISCLAIMER,
         )

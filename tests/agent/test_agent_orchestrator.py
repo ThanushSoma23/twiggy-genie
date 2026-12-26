@@ -368,7 +368,7 @@ def test_chat_recommendation_queries_and_no_match_message(
         session_id="det-queries",
     )
     assert no_match.recommendations == []
-    assert "no safe dishes matched" in no_match.assistant_message.lower()
+    assert "couldn't find" in no_match.assistant_message.lower()
     assert "biryani" in no_match.assistant_message.lower()
     assert "10" in no_match.assistant_message
 
@@ -434,7 +434,7 @@ def test_agent_replaces_optimistic_message_when_zero_dishes_match(
         session_id="agent-zero-match",
     )
     assert resp.recommendations == []
-    assert "no safe dishes matched" in resp.assistant_message.lower()
+    assert "couldn't find" in resp.assistant_message.lower()
     assert "here are some biryani options" not in resp.assistant_message.lower()
     assert len(resp.clarifying_questions) >= 1
 
@@ -507,3 +507,351 @@ def test_followup_constraints_and_spice_conflict_handling(
         d.veg_type == "veg" and d.price <= 300 and d.spice_level >= 3
         for d in t4.recommendations
     )
+
+
+def test_conversational_intelligence_scenarios_and_memory(
+    sqlite_session: Session,
+    dataset_dir: Path,
+) -> None:
+    """Covers natural cravings, diversity, rejections, cheaper, ordinals, compare & pizza."""
+    _seed(sqlite_session, dataset_dir)
+    store = InMemoryConversationStore()
+    orch = _orchestrator(sqlite_session, provider=None, store=store, session_key="conv-iq-1")
+
+    # 1. "I'm hungry." & "Surprise me." -> returns diverse real options, no robotic text.
+    r_hungry = orch.handle_message(
+        ChatRequest(message="I'm hungry.", city="Bengaluru", conversation_id="ci-1"),
+        session_id="conv-iq-1",
+    )
+    assert len(r_hungry.recommendations) >= 1
+    assert "i checked your request against backend rules" not in r_hungry.assistant_message.lower()
+
+    r_surprise = orch.handle_message(
+        ChatRequest(message="Surprise me.", city="Bengaluru", conversation_id="ci-2"),
+        session_id="conv-iq-1",
+    )
+    assert len(r_surprise.recommendations) == 5
+    # Diversity check: distinct dish IDs returned.
+    assert len({d.id for d in r_surprise.recommendations}) == 5
+
+    # 2. "Something spicy under ₹300." -> no redundant questions about budget/spice.
+    r_spicy = orch.handle_message(
+        ChatRequest(
+            message="Something spicy under ₹300.",
+            city="Bengaluru",
+            conversation_id="ci-3",
+        ),
+        session_id="conv-iq-1",
+    )
+    assert len(r_spicy.recommendations) >= 1
+    assert all(d.price <= 300 and d.spice_level >= 3 for d in r_spicy.recommendations)
+
+    # 3. "I want the second one." & "Compare the first and third dishes."
+    r_second = orch.handle_message(
+        ChatRequest(message="I want the second one.", conversation_id="ci-3"),
+        session_id="conv-iq-1",
+    )
+    expected_second = r_spicy.recommendations[1]
+    assert expected_second.name in r_second.assistant_message
+    assert any(d.id == expected_second.id for d in r_second.recommendations)
+
+    r_compare = orch.handle_message(
+        ChatRequest(message="Compare the first and third dishes.", conversation_id="ci-3"),
+        session_id="conv-iq-1",
+    )
+    assert r_spicy.recommendations[0].name in r_compare.assistant_message
+    assert r_spicy.recommendations[2].name in r_compare.assistant_message
+    assert "best value" in r_compare.assistant_message.lower()
+
+    # 4. "I don't like these options." / "Show me something different." -> excludes previous IDs.
+    prev_ids = {d.id for d in r_spicy.recommendations}
+    r_diff = orch.handle_message(
+        ChatRequest(message="I don't like these options. Show me something different.",
+                    conversation_id="ci-3"),
+        session_id="conv-iq-1",
+    )
+    assert r_diff.recommendations
+    assert not ({d.id for d in r_diff.recommendations} & prev_ids)
+
+    # 5. "Make it cheaper." -> lowers budget below previous shortlist.
+    old_budget = r_diff.active_constraints["budget"]
+    r_cheaper = orch.handle_message(
+        ChatRequest(message="Can I get something similar but cheaper?", conversation_id="ci-3"),
+        session_id="conv-iq-1",
+    )
+    assert r_cheaper.active_constraints["budget"] < old_budget
+    if r_cheaper.recommendations:
+        assert all(
+            d.price <= r_cheaper.active_constraints["budget"] for d in r_cheaper.recommendations
+        )
+
+    # 6. "Show me desserts instead." & "Something healthy for tonight."
+    r_dessert = orch.handle_message(
+        ChatRequest(
+            message="Show me desserts instead.",
+            city="Bengaluru",
+            conversation_id="ci-4",
+        ),
+        session_id="conv-iq-1",
+    )
+    assert len(r_dessert.recommendations) >= 1
+
+    r_healthy = orch.handle_message(
+        ChatRequest(
+            message="Something healthy for tonight.",
+            city="Bengaluru",
+            conversation_id="ci-5",
+        ),
+        session_id="conv-iq-1",
+    )
+    assert len(r_healthy.recommendations) >= 1
+
+    # 7. "I'm bored of dosa." -> excludes dosa from recommendations.
+    r_no_dosa = orch.handle_message(
+        ChatRequest(message="I'm bored of dosa.", city="Bengaluru", conversation_id="ci-6"),
+        session_id="conv-iq-1",
+    )
+    assert "dosa" in r_no_dosa.active_constraints["rejected_keywords"]
+    assert all("dosa" not in d.name.lower() for d in r_no_dosa.recommendations)
+
+    # 8. "Forget that, I want pizza." -> honest empty response, never invents pizza.
+    r_pizza = orch.handle_message(
+        ChatRequest(
+            message="Forget that, I want pizza.",
+            city="Bengaluru",
+            conversation_id="ci-6",
+        ),
+        session_id="conv-iq-1",
+    )
+    assert r_pizza.recommendations == []
+    assert "pizza" in r_pizza.assistant_message.lower()
+
+
+def test_temporary_vs_saved_profile_diet_change_and_allergen_preservation(
+    sqlite_session: Session,
+    dataset_dir: Path,
+) -> None:
+    """Temp conversation veg can switch on explicit 'chicken biryani'; saved veg asks first."""
+    _seed(sqlite_session, dataset_dir)
+    store = InMemoryConversationStore()
+
+    # A. Temporary conversation veg (no saved profile diet)
+    temp_orch = _orchestrator(
+        sqlite_session,
+        provider=None,
+        store=store,
+        session_key="temp-diet-user",
+    )
+    t1 = temp_orch.handle_message(
+        ChatRequest(
+            message="Vegetarian dinner without peanuts.",
+            city="Hyderabad",
+            conversation_id="td-1",
+        ),
+        session_id="temp-diet-user",
+    )
+    assert t1.active_constraints["diet_type"] == "veg"
+    assert "peanut" in t1.active_constraints["excluded_allergens"]
+
+    # Asking for biryani alone must NOT drop vegetarian!
+    t2 = temp_orch.handle_message(
+        ChatRequest(message="Find me vegetarian biryani.", conversation_id="td-1"),
+        session_id="temp-diet-user",
+    )
+    assert t2.active_constraints["diet_type"] == "veg"
+    assert "peanut" in t2.active_constraints["excluded_allergens"]
+    assert all(d.veg_type == "veg" for d in t2.recommendations)
+
+    # Explicit "Actually, I want chicken biryani." switches temp diet -> nonveg, KEEPS peanut!
+    t3 = temp_orch.handle_message(
+        ChatRequest(message="Actually, I want chicken biryani.", conversation_id="td-1"),
+        session_id="temp-diet-user",
+    )
+    assert t3.active_constraints["diet_type"] == "nonveg"
+    assert "peanut" in t3.active_constraints["excluded_allergens"]
+    assert all("peanut" not in [a.lower() for a in d.allergens] for d in t3.recommendations)
+
+    # B. Saved profile vegetarian -> MUST ask confirmation before overriding!
+    prof_exec = TwiggyMCPExecutor(
+        ToolExecutionContext(
+            session_key="saved-veg-user",
+            default_diet_type="veg",
+            default_excluded_allergens=["peanut"],
+            _bound_session=sqlite_session,
+        )
+    )
+    saved_orch = TwiggyAgentOrchestrator(
+        executor=prof_exec,
+        provider=None,
+        store=store,
+        profile_diet_type="veg",
+        profile_excluded_allergens=["peanut"],
+    )
+    p1 = saved_orch.handle_message(
+        ChatRequest(
+            message="I'm bored of vegetarian food. Actually, I want chicken biryani.",
+            city="Hyderabad",
+            conversation_id="sv-1",
+        ),
+        session_id="saved-veg-user",
+    )
+    assert p1.active_constraints["diet_type"] == "veg"
+    assert p1.active_constraints["pending_diet_override"] == "nonveg"
+    assert p1.recommendations == []
+    assert "vegetarian" in p1.assistant_message.lower()
+    assert len(p1.clarifying_questions) >= 2
+
+    # Decline -> keeps veg, clears pending override!
+    p2_no = saved_orch.handle_message(
+        ChatRequest(message="No, keep it veg.", conversation_id="sv-1"),
+        session_id="saved-veg-user",
+    )
+    assert p2_no.active_constraints["diet_type"] == "veg"
+    assert p2_no.active_constraints["pending_diet_override"] is None
+    assert "peanut" in p2_no.active_constraints["excluded_allergens"]
+
+    # Ask again & confirm -> temporary override to nonveg, peanut STILL excluded!
+    saved_orch.handle_message(
+        ChatRequest(message="Actually, I want chicken biryani.", conversation_id="sv-1"),
+        session_id="saved-veg-user",
+    )
+    p3_yes = saved_orch.handle_message(
+        ChatRequest(message="Yes, switch for this order.", conversation_id="sv-1"),
+        session_id="saved-veg-user",
+    )
+    assert p3_yes.active_constraints["diet_type"] == "nonveg"
+    assert p3_yes.active_constraints["pending_diet_override"] is None
+    assert "peanut" in p3_yes.active_constraints["excluded_allergens"]
+    assert all("peanut" not in [a.lower() for a in d.allergens] for d in p3_yes.recommendations)
+
+
+def test_ordinal_reference_consistency_and_markdown_stripping(
+    sqlite_session: Session,
+    dataset_dir: Path,
+) -> None:
+    """Backend resolves ordinals authoritatively, blocks wrong LLM names, and strips markdown."""
+    from app.agent.provider import strip_markdown_formatting
+
+    # Clean markdown stripping while preserving paragraphs, bullets, prices, and ratings.
+    raw = (
+        "### Picks\n\n"
+        "* **Dabeli (Large)** — ₹92, *mild*, `R109`\n"
+        "* __Fruit Custard__ — ₹100 (4.9★)\n"
+    )
+    cleaned = strip_markdown_formatting(raw)
+    assert "**" not in cleaned
+    assert "__" not in cleaned
+    assert "`" not in cleaned
+    assert "###" not in cleaned
+    assert "• Dabeli (Large) — ₹92, mild, R109" in cleaned
+    assert "• Fruit Custard — ₹100 (4.9★)" in cleaned
+
+    class _SynthesizingMockProvider(_MockProvider):
+        def __init__(self, plans: list[AgentPlan | Exception], replies: list[str]) -> None:
+            super().__init__(plans)
+            self._replies = list(replies)
+            self.seen_ref_dishes: list[list[dict[str, Any]]] = []
+            self.seen_histories: list[list[dict[str, str]]] = []
+
+        def synthesize_reply(
+            self,
+            *,
+            user_message: str,
+            intent: str,
+            constraints_snapshot: dict[str, Any],
+            verified_dishes: list[dict[str, Any]],
+            referenced_dishes: list[dict[str, Any]],
+            history: list[dict[str, str]],
+            order_confirmed: bool = False,
+            extra_note: str | None = None,
+        ) -> str | None:
+            self.seen_ref_dishes.append(list(referenced_dishes))
+            self.seen_histories.append(list(history))
+            return self._replies.pop(0) if self._replies else None
+
+    _seed(sqlite_session, dataset_dir)
+    store = InMemoryConversationStore()
+    mock = _SynthesizingMockProvider(
+        plans=[
+            AgentPlan(
+                intent="surprise",
+                assistant_message="",
+                tool_calls=[
+                    PlannedToolCall(name="search_dishes", arguments={"city": "Bengaluru"})
+                ],
+            ),
+            AgentPlan(intent="inspect_dish", assistant_message=""),
+            AgentPlan(intent="compare", assistant_message=""),
+            AgentPlan(intent="inspect_dish", assistant_message=""),
+            AgentPlan(
+                intent="cheaper",
+                assistant_message="",
+                tool_calls=[
+                    PlannedToolCall(name="search_dishes", arguments={"city": "Bengaluru"})
+                ],
+            ),
+        ],
+        replies=[
+            "Here are great **Bengaluru** picks for you!",
+            "PLACEHOLDER_SECOND",
+            "PLACEHOLDER_COMPARE",
+            "PLACEHOLDER_LAST",
+            "Here are **budget-friendly** picks!",
+        ],
+    )
+    orch = _orchestrator(
+        sqlite_session,
+        provider=mock,
+        store=store,
+        session_key="ordinal-polish",
+    )
+
+    t1 = orch.handle_message(
+        ChatRequest(message="Surprise me.", city="Bengaluru", conversation_id="ord-1"),
+        session_id="ordinal-polish",
+    )
+    assert len(t1.recommendations) == 5
+    assert "**" not in t1.assistant_message
+    first_d, second_d, third_d, _, last_d = t1.recommendations
+
+    mock._replies[0] = f"You chose {third_d.name} instead of {second_d.name}!"
+    mock._replies[1] = f"Comparing **{first_d.name}** and **{third_d.name}**!"
+    mock._replies[2] = f"You chose {first_d.name}!"
+
+    t2 = orch.handle_message(
+        ChatRequest(message="I want the second one.", conversation_id="ord-1"),
+        session_id="ordinal-polish",
+    )
+    assert [d.id for d in t2.recommendations] == [second_d.id]
+    assert mock.seen_ref_dishes[1][0]["dish_id"] == second_d.id
+    assert mock.seen_histories[1] == []
+    assert second_d.name in t2.assistant_message
+    assert third_d.name not in t2.assistant_message
+    assert "**" not in t2.assistant_message
+
+    t3 = orch.handle_message(
+        ChatRequest(message="Compare the first and third.", conversation_id="ord-1"),
+        session_id="ordinal-polish",
+    )
+    assert [d.id for d in t3.recommendations] == [first_d.id, third_d.id]
+    assert [d["dish_id"] for d in mock.seen_ref_dishes[2]] == [first_d.id, third_d.id]
+    assert mock.seen_histories[2] == []
+    assert first_d.name in t3.assistant_message and third_d.name in t3.assistant_message
+    assert "**" not in t3.assistant_message
+
+    t4 = orch.handle_message(
+        ChatRequest(message="Show me the last one.", conversation_id="ord-1"),
+        session_id="ordinal-polish",
+    )
+    assert [d.id for d in t4.recommendations] == [last_d.id]
+    assert mock.seen_ref_dishes[3][0]["dish_id"] == last_d.id
+    assert last_d.name in t4.assistant_message
+    assert first_d.name not in t4.assistant_message
+
+    t5 = orch.handle_message(
+        ChatRequest(message="Make it cheaper.", conversation_id="ord-1"),
+        session_id="ordinal-polish",
+    )
+    assert "**" not in t5.assistant_message
+    assert t5.active_constraints["budget"] is not None
+    assert all(d.price <= t5.active_constraints["budget"] for d in t5.recommendations)

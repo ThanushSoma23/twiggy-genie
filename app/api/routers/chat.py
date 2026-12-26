@@ -83,11 +83,19 @@ def chat_endpoint(
         _bound_session=session,
     )
     executor = TwiggyMCPExecutor(context)
+    profile_diet = (
+        user.dietary_profile.diet_type
+        if user.dietary_profile is not None
+        else None
+    )
+    profile_allergens = [pref.allergen for pref in user.allergen_preferences]
     orchestrator = TwiggyAgentOrchestrator(
         executor=executor,
         provider=provider,
         store=store,
         max_tool_calls=settings.agent_max_tool_calls,
+        profile_diet_type=profile_diet,
+        profile_excluded_allergens=profile_allergens,
     )
     response = orchestrator.handle_message(payload, session_id=session_id)
     session.commit()

@@ -60,14 +60,131 @@ _AMBIGUOUS_MESSAGES = frozenset(
     {
         "something nice",
         "anything",
-        "surprise me",
         "make it two",
         "food",
         "hungry",
         "help",
         "order food",
+        "order something for me",
+        "order something",
         "same as last time",
     }
+)
+
+_ORDINAL_WORDS: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "one": 1,
+    "second": 2,
+    "2nd": 2,
+    "two": 2,
+    "third": 3,
+    "3rd": 3,
+    "three": 3,
+    "fourth": 4,
+    "4th": 4,
+    "four": 4,
+    "fifth": 5,
+    "5th": 5,
+    "five": 5,
+    "last": -1,
+}
+
+_BORED_OF_RE = re.compile(
+    r"\b(?:bored of|tired of|sick of|no more|skip|exclude|not in the mood for|"
+    r"don'?t want|dont want|hate)\s+([a-z][a-z\s-]{1,28})",
+    re.IGNORECASE,
+)
+
+_NONVEG_MEAT_RE = re.compile(
+    r"\b(?:chicken|mutton|lamb|beef|pork|fish|prawn|prawns|shrimp|crab|seafood|non[\s-]?veg)\b",
+    re.IGNORECASE,
+)
+
+_DIET_BOREDOM_RE = re.compile(
+    r"\b(?:bored of|tired of|sick of|done with|forget|not just|switch from|change from)\s+"
+    r"(?:being\s+)?(?:vegetarian|veg|jain)\b",
+    re.IGNORECASE,
+)
+
+_TOPIC_SWITCH_RE = re.compile(
+    r"\b(?:actually|instead|forget that|never\s*mind|nevermind|change my mind|scratch that)\b",
+    re.IGNORECASE,
+)
+
+_CHEAPER_RE = re.compile(
+    r"\b(?:cheaper|less expensive|more affordable|lower budget|lower price|budget[\s-]?friendly)\b",
+    re.IGNORECASE,
+)
+
+_REJECT_LIST_RE = re.compile(
+    r"\b(?:don'?t like these|dont like these|none of these|dislike these|"
+    r"not these|something different|different options|other options|show me others|"
+    r"something else|try again|more options)\b",
+    re.IGNORECASE,
+)
+
+_SURPRISE_RE = re.compile(
+    r"\b(?:surprise me|what would you recommend|recommend something|"
+    r"i'?m starving|im starving|i'?m hungry|im hungry|what should i eat|"
+    r"don'?t know what to eat|dont know what to eat)\b",
+    re.IGNORECASE,
+)
+
+_COMPARE_RE = re.compile(r"\b(?:compare|difference between|vs\.?|versus)\b", re.IGNORECASE)
+
+_MOOD_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("light", r"\b(?:light|healthy|clean|low[\s-]?cal|salad|fresh|nutritious)\b"),
+    ("sweet", r"\b(?:sweet|dessert|desserts|mithai|sugar|craving sweet|chocolate)\b"),
+    ("comforting", r"\b(?:comfort|comforting|cozy|warm|heavy|filling|hearty)\b"),
+    ("spicy", r"\b(?:spicy|fiery|hot|tangy|chatpata|masaledar)\b"),
+    ("snack", r"\b(?:snack|snacks|chaat|street food|munchies|bite)\b"),
+)
+
+_CUISINE_ALIASES: tuple[tuple[str, str], ...] = (
+    ("South Indian", r"\bsouth[\s-]?indian\b"),
+    ("North Indian", r"\bnorth[\s-]?indian\b"),
+    ("Chinese", r"\b(?:chinese|indo[\s-]?chinese|hakka|noodles|manchurian)\b"),
+    ("Biryani", r"\bbiryani(?:s)?\b"),
+    ("Street Food", r"\b(?:street[\s-]?food|chaat)\b"),
+    ("Healthy", r"\b(?:healthy|light|diet food|low[\s-]?cal|nutritious)\b"),
+    ("Desserts", r"\b(?:dessert|desserts|sweet|sweets|mithai)\b"),
+    ("Seafood", r"\b(?:seafood|coastal)\b"),
+)
+
+_ALLERGEN_CANONICAL: dict[str, str] = {
+    "peanut": "peanut",
+    "peanuts": "peanut",
+    "groundnut": "peanut",
+    "groundnuts": "peanut",
+    "tree nut": "tree_nut",
+    "tree nuts": "tree_nut",
+    "tree_nut": "tree_nut",
+    "almond": "tree_nut",
+    "almonds": "tree_nut",
+    "dairy": "dairy",
+    "milk": "dairy",
+    "lactose": "dairy",
+    "gluten": "gluten",
+    "wheat": "gluten",
+    "soy": "soy",
+    "soya": "soy",
+    "egg": "egg",
+    "eggs": "egg",
+    "shellfish": "shellfish",
+    "prawn": "shellfish",
+    "prawns": "shellfish",
+    "shrimp": "shellfish",
+    "crab": "shellfish",
+}
+
+_YES_CONFIRM_RE = re.compile(
+    r"^\s*(?:yes|yeah|yep|sure|okay|ok|go ahead|please do|change it|switch it)\b",
+    re.IGNORECASE,
+)
+_NO_DECLINE_RE = re.compile(
+    r"^\s*(?:no|nope|nah|keep it|keep my|don'?t change|dont change|stay)\b",
+    re.IGNORECASE,
 )
 
 _EXPLICIT_CONFIRM_RE = re.compile(
@@ -83,6 +200,42 @@ _EXPLICIT_HIGH_VALUE_RE = re.compile(
     r"\b(?:high[\s-]?value|above\s*2000|over\s*2000|2,?000|large\s+order|yes[\s,]+i\s+confirm)\b",
     re.IGNORECASE,
 )
+
+
+def canonicalize_allergens(items: list[str] | tuple[str, ...]) -> list[str]:
+    """Map singular/plural allergen variants (e.g. 'peanuts') to canonical backend keys."""
+    out: set[str] = set()
+    for raw in items:
+        cleaned = str(raw).strip().lower()
+        if not cleaned:
+            continue
+        out.add(_ALLERGEN_CANONICAL.get(cleaned, cleaned))
+    return sorted(out)
+
+
+def _extract_referenced_indices(lowered: str) -> list[int]:
+    """Detect ordinal references like 'the second one' or 'first and third dishes'."""
+    if not re.search(
+        r"\b(?:one|dish|dishes|item|items|option|options|compare|pick|want|like|about|that)\b",
+        lowered,
+    ):
+        return []
+    # Avoid treating quantity expressions like "two biryanis" or "for two" as ordinals.
+    if re.search(r"\bfor two\b", lowered):
+        return []
+    found: list[int] = []
+    # Strong ordinal patterns (1st/first/2nd/second/...)
+    strong_pattern = re.compile(
+        r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)\b"
+        r"|(?:option|item|dish|number|#)\s*([1-5])\b",
+        re.IGNORECASE,
+    )
+    for m in strong_pattern.finditer(lowered):
+        token = (m.group(1) or m.group(2) or "").lower()
+        idx = int(token) if token.isdigit() else _ORDINAL_WORDS.get(token)
+        if idx is not None and idx not in found:
+            found.append(idx)
+    return found
 
 
 @dataclass(frozen=True)
@@ -101,6 +254,19 @@ class ExtractedConstraints:
     explicit_confirm: bool = False
     explicit_high_value_confirm: bool = False
     search_query: str | None = None
+    # Advanced conversational signals
+    mood: str | None = None
+    referenced_indices: list[int] = field(default_factory=list)
+    avoid_keywords: list[str] = field(default_factory=list)
+    explicit_diet_relax: bool = False
+    topic_switch: bool = False
+    wants_cheaper: bool = False
+    rejects_previous: bool = False
+    wants_surprise: bool = False
+    wants_compare: bool = False
+    is_yes: bool = False
+    is_no: bool = False
+    requested_unmatched_dish: str | None = None
 
 
 def extract_constraints_from_text(message: str) -> ExtractedConstraints:
@@ -138,19 +304,73 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
     excluded_allergens = sorted(set(excluded_allergens))
 
     cuisine: str | None = None
-    for c_name in KNOWN_CUISINES:
-        if c_name.lower() in lowered:
+    for c_name, c_pat in _CUISINE_ALIASES:
+        if re.search(c_pat, lowered):
             cuisine = c_name
             break
+
+    mood: str | None = None
+    for mood_name, mood_pat in _MOOD_PATTERNS:
+        if re.search(mood_pat, lowered):
+            mood = mood_name
+            break
+
+    # Explicit diet relaxation ONLY when the USER asks for a meat/non-veg dish or expresses
+    # wanting to move away from veg/jain — never inferred from "biryani" alone or LLM drift.
+    explicit_diet_relax = False
+    if _DIET_BOREDOM_RE.search(lowered):
+        explicit_diet_relax = True
+    elif diet_type is None and _NONVEG_MEAT_RE.search(lowered):
+        # Avoid treating "no chicken" / "without fish" / "allergic to prawns" as wanting meat!
+        meat_match = _NONVEG_MEAT_RE.search(lowered)
+        if meat_match:
+            prefix = lowered[max(0, meat_match.start() - 18) : meat_match.start()]
+            if not re.search(r"\b(?:no|without|avoid|free of|allergic to)\s*$", prefix):
+                explicit_diet_relax = True
+                diet_type = "nonveg"
+
+    # Extract explicit "bored of <X>" / "no more <X>" dish exclusions (avoiding allergens/diets).
+    avoid_keywords: list[str] = []
+    for bm in _BORED_OF_RE.finditer(lowered):
+        phrase = re.sub(r"[.!?]+$", "", bm.group(1)).strip()
+        first_words = phrase.split()
+        if not first_words:
+            continue
+        candidate_kw = " ".join(first_words[:2]) if len(first_words) >= 2 else first_words[0]
+        for kw in ("dosa", "idli", "vada", "upma", "biryani", "paneer", "paratha", "chole", "dal",
+                   "noodles", "manchurian", "prawn", "crab", "fish", "chicken", "mutton", "chaat",
+                   "samosa", "gulab jamun", "rasmalai", "salad", "khichdi"):
+            if kw in phrase and kw not in avoid_keywords:
+                avoid_keywords.append(kw)
+        if not avoid_keywords and candidate_kw in ("pizza", "burger", "pasta", "rice"):
+            avoid_keywords.append(candidate_kw)
+
+    # Detect explicit requests for foods absent from our dataset (e.g. pizza, burger, sushi).
+    requested_unmatched_dish: str | None = None
+    unmatched_match = re.search(
+        r"\b(pizza|burger|sushi|tacos?|pasta|sandwich|momos?|shawarma|kebab|ramen)\b",
+        lowered,
+    )
+    if unmatched_match:
+        requested_unmatched_dish = unmatched_match.group(1).lower()
+
+    topic_switch = bool(_TOPIC_SWITCH_RE.search(lowered))
+    wants_cheaper = bool(_CHEAPER_RE.search(lowered))
+    rejects_previous = bool(_REJECT_LIST_RE.search(lowered))
+    wants_surprise = bool(_SURPRISE_RE.search(lowered))
+    wants_compare = bool(_COMPARE_RE.search(lowered))
+    referenced_indices = _extract_referenced_indices(lowered)
+    is_yes = bool(_YES_CONFIRM_RE.search(lowered))
+    is_no = bool(_NO_DECLINE_RE.search(lowered))
 
     min_spice: int | None = None
     max_spice: int | None = None
     if re.search(r"\b(?:very spicy|extra spicy|super spicy)\b", lowered):
         min_spice = 4
+    elif re.search(r"\b(?:not too spicy|not very spicy|less spicy|mild|light|bland)\b", lowered):
+        max_spice = 2
     elif re.search(r"\bspicy\b", lowered):
         min_spice = 3
-    elif re.search(r"\b(?:mild|not spicy|light|bland|less spicy)\b", lowered):
-        max_spice = 2
 
     budget: int | None = None
     b_match = _BUDGET_RE.search(text) or _RUPEE_RE.search(text)
@@ -231,14 +451,26 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         "dal",
     )
     for keyword in keywords:
+        if keyword in avoid_keywords:
+            continue
         if re.search(rf"\b{re.escape(keyword)}(?:s|es)?\b", lowered):
             search_query = keyword
             break
 
+    if (
+        search_query is None
+        and requested_unmatched_dish
+        and requested_unmatched_dish not in avoid_keywords
+    ):
+        search_query = requested_unmatched_dish
+
+    if _DIET_BOREDOM_RE.search(lowered) and search_query in ("vegetarian", "veg"):
+        search_query = None
+
     return ExtractedConstraints(
         city=city,
         diet_type=diet_type,
-        excluded_allergens=excluded_allergens,
+        excluded_allergens=canonicalize_allergens(excluded_allergens),
         cuisine=cuisine,
         min_spice_level=min_spice,
         max_spice_level=max_spice,
@@ -250,4 +482,16 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         explicit_confirm=explicit_confirm,
         explicit_high_value_confirm=explicit_high_value_confirm,
         search_query=search_query,
+        mood=mood,
+        referenced_indices=referenced_indices,
+        avoid_keywords=avoid_keywords,
+        explicit_diet_relax=explicit_diet_relax,
+        topic_switch=topic_switch,
+        wants_cheaper=wants_cheaper,
+        rejects_previous=rejects_previous,
+        wants_surprise=wants_surprise,
+        wants_compare=wants_compare,
+        is_yes=is_yes,
+        is_no=is_no,
+        requested_unmatched_dish=requested_unmatched_dish,
     )

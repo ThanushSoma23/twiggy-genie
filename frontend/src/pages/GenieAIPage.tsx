@@ -108,7 +108,7 @@ export function GenieAIPage() {
 
                 <div className="max-w-[85%] space-y-3 sm:max-w-[78%]">
                   <div
-                    className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                    className={`whitespace-pre-line rounded-2xl px-4 py-3 text-sm leading-relaxed ${
                       isUser
                         ? 'rounded-tr-sm bg-orange-brand text-white shadow-sm'
                         : 'rounded-tl-sm border border-cream-border bg-white text-charcoal'

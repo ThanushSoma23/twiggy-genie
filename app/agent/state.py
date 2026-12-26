@@ -1,8 +1,14 @@
-"""Conversation state and monotonic constraint preservation for the Twiggy Genie agent.
+"""Conversation state and layered constraint preservation for the Twiggy Genie agent.
 
-Active customer safety constraints (allergens, dietary preference, budget, city,
-and delivery address) are preserved across follow-up messages and never silently
-dropped by the LLM or retrieved database text.
+Separates:
+1. Persistent profile preferences (saved DB dietary & allergen settings).
+2. Temporary conversation preferences (mood, cuisine, spice, budget, temp diet).
+3. Explicit per-turn changes / rejections (e.g., "bored of dosa", "make it cheaper",
+   "actually I want chicken biryani", "the second one").
+
+Allergen exclusions are strictly monotonic and never automatically removed.
+LLM hallucinations can never silently relax an active dietary restriction; only
+an explicit user request (or confirmation of a saved-profile override) can do so.
 """
 
 from __future__ import annotations
@@ -24,21 +30,68 @@ _DIET_STRICTNESS: dict[str, int] = {
 }
 
 
+@dataclass(frozen=True)
+class ShortlistItem:
+    """Compact snapshot of a previously recommended real backend dish."""
+
+    dish_id: str
+    name: str
+    restaurant_id: str
+    price: int
+    veg_type: str
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    prep_minutes: int
+    rating: float
+
+    def to_public_dict(self, index: int) -> dict[str, Any]:
+        return {
+            "index": index,
+            "dish_id": self.dish_id,
+            "name": self.name,
+            "restaurant_id": self.restaurant_id,
+            "price": self.price,
+            "veg_type": self.veg_type,
+            "jain_friendly": self.jain_friendly,
+            "spice_level": self.spice_level,
+            "allergens": list(self.allergens),
+            "prep_minutes": self.prep_minutes,
+            "rating": self.rating,
+        }
+
+
 @dataclass
 class ConversationConstraints:
-    """Preserved customer constraints across multi-turn conversations."""
+    """Preserved customer constraints and rich context across multi-turn conversations."""
 
     city: str | None = None
     delivery_address: str | None = None
     delivery_lat: float | None = None
     delivery_lng: float | None = None
+    # Effective active dietary preference (conversation or profile).
     diet_type: str | None = None
+    # Saved DB profile preferences (used to decide confirm-before-override vs temp change).
+    profile_diet_type: str | None = None
+    profile_excluded_allergens: list[str] = field(default_factory=list)
+    # Whether the user explicitly confirmed overriding a saved profile diet for this chat.
+    profile_diet_override_confirmed: bool = False
+    pending_diet_override: str | None = None
+    # Strictly monotonic allergen exclusions (union of profile + all conversation turns).
     excluded_allergens: list[str] = field(default_factory=list)
     cuisine: str | None = None
     min_spice_level: int | None = None
     max_spice_level: int | None = None
     budget: int | None = None
     quantity: int | None = None
+    # Rich conversational memory
+    food_mood: str | None = None
+    current_topic: str | None = None
+    last_search_query: str | None = None
+    rejected_dish_ids: list[str] = field(default_factory=list)
+    rejected_keywords: list[str] = field(default_factory=list)
+    last_recommendations: list[ShortlistItem] = field(default_factory=list)
+    last_pending_questions: list[str] = field(default_factory=list)
     selected_restaurant_id: str | None = None
     selected_dish_id: str | None = None
     pending_order_id: str | None = None
@@ -54,12 +107,19 @@ class ConversationConstraints:
             "city": self.city,
             "delivery_address": self.delivery_address,
             "diet_type": self.diet_type,
+            "profile_diet_type": self.profile_diet_type,
+            "pending_diet_override": self.pending_diet_override,
             "excluded_allergens": list(self.excluded_allergens),
             "cuisine": self.cuisine,
             "min_spice_level": self.min_spice_level,
             "max_spice_level": self.max_spice_level,
             "budget": self.budget,
             "quantity": self.quantity,
+            "food_mood": self.food_mood,
+            "current_topic": self.current_topic,
+            "rejected_keywords": list(self.rejected_keywords),
+            "rejected_dish_count": len(self.rejected_dish_ids),
+            "last_recommendation_count": len(self.last_recommendations),
             "selected_restaurant_id": self.selected_restaurant_id,
             "selected_dish_id": self.selected_dish_id,
             "awaiting_confirmation": self.awaiting_confirmation,
@@ -67,6 +127,18 @@ class ConversationConstraints:
             "last_order_id": self.last_order_id,
             "last_order_status": self.last_order_status,
         }
+
+    def to_llm_context_dict(self) -> dict[str, Any]:
+        """Compact structured memory snapshot passed to the LLM planner."""
+        data = self.to_public_dict()
+        data["last_search_query"] = self.last_search_query
+        data["rejected_dish_ids"] = list(self.rejected_dish_ids[-20:])
+        data["last_recommendations"] = [
+            item.to_public_dict(idx)
+            for idx, item in enumerate(self.last_recommendations[:5], start=1)
+        ]
+        data["last_pending_questions"] = list(self.last_pending_questions[:3])
+        return data
 
 
 def merge_constraints(
@@ -139,12 +211,23 @@ def merge_constraints(
         delivery_lat=delivery_lat if delivery_lat is not None else existing.delivery_lat,
         delivery_lng=delivery_lng if delivery_lng is not None else existing.delivery_lng,
         diet_type=new_diet,
+        profile_diet_type=existing.profile_diet_type,
+        profile_excluded_allergens=list(existing.profile_excluded_allergens),
+        profile_diet_override_confirmed=existing.profile_diet_override_confirmed,
+        pending_diet_override=existing.pending_diet_override,
         excluded_allergens=merged_allergens,
         cuisine=cuisine.strip() if cuisine and cuisine.strip() else existing.cuisine,
         min_spice_level=new_min_spice,
         max_spice_level=new_max_spice,
         budget=new_budget,
         quantity=quantity if (quantity is not None and quantity > 0) else existing.quantity,
+        food_mood=existing.food_mood,
+        current_topic=existing.current_topic,
+        last_search_query=existing.last_search_query,
+        rejected_dish_ids=list(existing.rejected_dish_ids),
+        rejected_keywords=list(existing.rejected_keywords),
+        last_recommendations=list(existing.last_recommendations),
+        last_pending_questions=list(existing.last_pending_questions),
         selected_restaurant_id=(
             selected_restaurant_id.strip()
             if selected_restaurant_id and selected_restaurant_id.strip()
