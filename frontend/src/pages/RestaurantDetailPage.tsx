@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router-dom';
 import { DietBadge } from '../components/common/DietBadge';
 import { SpiceMeter } from '../components/common/SpiceMeter';
 import { useAppState } from '../context/AppContext';
+import { CURATED_DISH_IDS, getCuratedDishImageByName } from '../data/curatedDishes';
 import { formatINR } from '../data/mockData';
 import {
   APIRequestError,
@@ -12,6 +13,39 @@ import {
   twiggyApi,
 } from '../services/apiClient';
 import { Dish, Restaurant } from '../types';
+
+const MENU_DISPLAY_LIMIT = 20;
+
+function stableSeedHash(input: string): number {
+  let hash = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash = (hash * 31 + input.charCodeAt(i)) >>> 0;
+  }
+  return hash;
+}
+
+function selectRestaurantMenu(items: Dish[], restaurantId: string): Dish[] {
+  const withCuratedImages = items.map((dish) => {
+    if (CURATED_DISH_IDS.has(dish.id)) return dish;
+    const matched = getCuratedDishImageByName(dish.name);
+    return matched ? { ...dish, image: matched } : dish;
+  });
+
+  const directCurated = withCuratedImages.filter((d) => CURATED_DISH_IDS.has(d.id));
+  const rest = withCuratedImages
+    .filter((d) => !CURATED_DISH_IDS.has(d.id))
+    .sort((a, b) => {
+      const aMatched = getCuratedDishImageByName(a.name) ? 0 : 1;
+      const bMatched = getCuratedDishImageByName(b.name) ? 0 : 1;
+      if (aMatched !== bMatched) return aMatched - bMatched;
+      return (
+        stableSeedHash(`${restaurantId}:${a.id}`) -
+        stableSeedHash(`${restaurantId}:${b.id}`)
+      );
+    });
+
+  return [...directCurated, ...rest].slice(0, MENU_DISPLAY_LIMIT);
+}
 
 export function RestaurantDetailPage() {
   const { restaurantId } = useParams<{ restaurantId: string }>();
@@ -73,13 +107,12 @@ export function RestaurantDetailPage() {
   const restaurant = isBackendConnected
     ? (fetchedRestaurant ?? restaurants.find((r) => r.id === restaurantId) ?? null)
     : (restaurants.find((r) => r.id === restaurantId) ?? null);
-  const menuDishes = useMemo(
-    () =>
-      isBackendConnected
-        ? (fetchedMenu ?? [])
-        : dishes.filter((d) => d.restaurantId === restaurantId),
-    [dishes, fetchedMenu, isBackendConnected, restaurantId],
-  );
+  const menuDishes = useMemo(() => {
+    const raw = isBackendConnected
+      ? (fetchedMenu ?? [])
+      : dishes.filter((d) => d.restaurantId === restaurantId);
+    return selectRestaurantMenu(raw, restaurantId ?? '');
+  }, [dishes, fetchedMenu, isBackendConnected, restaurantId]);
 
   const categories = useMemo(
     () => ['All', ...Array.from(new Set(menuDishes.map((d) => d.category)))],

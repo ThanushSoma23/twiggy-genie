@@ -4,11 +4,19 @@ import { useSearchParams } from 'react-router-dom';
 import { DishCard } from '../components/common/DishCard';
 import { RestaurantCard } from '../components/common/RestaurantCard';
 import { useAppState } from '../context/AppContext';
+import {
+  CURATED_DISH_ENTRIES,
+  CURATED_DISH_IDS,
+  getCuratedDishImage,
+  getCuratedDishImageByName,
+  normalizeCuratedDishName,
+} from '../data/curatedDishes';
 import { CUISINES } from '../data/mockData';
 import {
   APIRequestError,
   mapBackendDish,
   mapBackendRestaurant,
+  normalizeCityForBackend,
   twiggyApi,
 } from '../services/apiClient';
 import { Dish, Restaurant, VegType } from '../types';
@@ -17,11 +25,62 @@ type TabMode = 'dishes' | 'restaurants';
 type PriceFilter = 'all' | 'under200' | '200to350' | 'above350';
 type SpiceFilter = 'all' | 'mild' | 'medium' | 'spicy';
 
+const NEARBY_RADIUS_KM = 10;
+const NEARBY_MAX_RESULTS = 25;
+const MENU_BATCH_SIZE = 5;
+const DISH_PAGE_LIMIT = 200;
+const MAX_DISH_PAGES = 5;
+const CURATED_FALLBACK_DISHES: Dish[] = CURATED_DISH_ENTRIES.map((entry) => entry.fallbackDish);
+const _VARIANT_NAME_RE = /\s+\((?:regular|large|combo|special)\)$/i;
+
+interface CachedLocationData {
+  restaurants: Restaurant[];
+  dishes: Dish[];
+}
+
+const locationCache = new Map<string, CachedLocationData>();
+
+function resolveCuratedImage(dish: Dish): string | undefined {
+  return getCuratedDishImage(dish.id) ?? getCuratedDishImageByName(dish.name);
+}
+
+function compareDishPriority(a: Dish, b: Dish): number {
+  const aCurated = CURATED_DISH_IDS.has(a.id) ? 0 : 1;
+  const bCurated = CURATED_DISH_IDS.has(b.id) ? 0 : 1;
+  if (aCurated !== bCurated) return aCurated - bCurated;
+
+  const aVariant = _VARIANT_NAME_RE.test(a.name.trim()) ? 1 : 0;
+  const bVariant = _VARIANT_NAME_RE.test(b.name.trim()) ? 1 : 0;
+  if (aVariant !== bVariant) return aVariant - bVariant;
+
+  if (b.rating !== a.rating) return b.rating - a.rating;
+  return a.id.localeCompare(b.id);
+}
+
+function deduplicateByBaseDish(items: Dish[]): Dish[] {
+  const bestByBase = new Map<string, Dish>();
+  for (const dish of items) {
+    const baseKey = normalizeCuratedDishName(dish.name);
+    const existing = bestByBase.get(baseKey);
+    if (!existing || compareDishPriority(dish, existing) < 0) {
+      bestByBase.set(baseKey, dish);
+    }
+  }
+  return Array.from(bestByBase.values()).sort((a, b) => {
+    const c = a.cuisine.localeCompare(b.cuisine);
+    if (c !== 0) return c;
+    return compareDishPriority(a, b);
+  });
+}
+
 export function ExplorePage() {
   const {
     isBackendConnected,
+    location,
+    activeDestination,
+    userGpsCoords,
+    gpsStatus,
     restaurants,
-    dishes,
     availableCuisines,
     getRestaurantById,
     registerDishes,
@@ -36,8 +95,34 @@ export function ExplorePage() {
   const [priceFilter, setPriceFilter] = useState<PriceFilter>('all');
   const [spiceFilter, setSpiceFilter] = useState<SpiceFilter>('all');
 
-  const [apiDishes, setApiDishes] = useState<Dish[] | null>(null);
-  const [apiRestaurants, setApiRestaurants] = useState<Restaurant[] | null>(null);
+  const selectedCity = normalizeCityForBackend(activeDestination?.city || location);
+  const hasDestCoords = activeDestination?.lat != null && activeDestination?.lng != null;
+  const useGpsCoords =
+    !hasDestCoords &&
+    userGpsCoords != null &&
+    gpsStatus === 'granted' &&
+    Boolean(activeDestination?.isPrimary);
+  const activeLat = hasDestCoords
+    ? activeDestination!.lat!
+    : useGpsCoords
+      ? userGpsCoords!.lat
+      : null;
+  const activeLng = hasDestCoords
+    ? activeDestination!.lng!
+    : useGpsCoords
+      ? userGpsCoords!.lng
+      : null;
+  const locationCacheKey =
+    activeLat != null && activeLng != null
+      ? `geo:${activeLat.toFixed(4)},${activeLng.toFixed(4)}`
+      : `city:${selectedCity.toLowerCase()}`;
+
+  const [apiDishes, setApiDishes] = useState<Dish[] | null>(
+    () => locationCache.get(locationCacheKey)?.dishes ?? null,
+  );
+  const [apiRestaurants, setApiRestaurants] = useState<Restaurant[] | null>(
+    () => locationCache.get(locationCacheKey)?.restaurants ?? null,
+  );
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -58,96 +143,173 @@ export function ExplorePage() {
     [availableCuisines, isBackendConnected],
   );
 
-  // Query live backend endpoints when connected so filters span the full 3,000-dish dataset.
+  // Load nearby restaurants (10 km radius) and their dishes strictly for the active
+  // delivery location so unrelated cities never appear in Explore.
   useEffect(() => {
     if (!isBackendConnected) return;
+    const cached = locationCache.get(locationCacheKey);
+    if (cached) {
+      setApiRestaurants(cached.restaurants);
+      setApiDishes(cached.dishes);
+      registerDishes(cached.dishes);
+      setErrorMsg(null);
+      return;
+    }
+
     let cancelled = false;
-    const timer = window.setTimeout(async () => {
+    async function loadNearbyCatalog() {
       setIsLoading(true);
       setErrorMsg(null);
+      setApiRestaurants([]);
+      setApiDishes([]);
       try {
-        if (tab === 'dishes') {
-          const params = new URLSearchParams({ limit: '100', sort_by: 'rating' });
-          if (query.trim()) params.set('query', query.trim());
-          if (vegFilter !== 'all') params.set('veg_type', vegFilter);
-          if (jainOnly) params.set('jain_friendly', 'true');
-          if (priceFilter === 'under200') params.set('max_price', '200');
-          if (priceFilter === '200to350') params.set('max_price', '350');
-          if (spiceFilter === 'mild') params.set('max_spice_level', '1');
-          if (spiceFilter === 'medium') {
-            params.set('min_spice_level', '2');
-            params.set('max_spice_level', '3');
-          }
-          if (spiceFilter === 'spicy') params.set('min_spice_level', '4');
-          const res = await twiggyApi.searchDishes(params);
-          if (cancelled) return;
-          const mapped = res.items.map((d) => mapBackendDish(d, getRestaurantById(d.restaurant_id)));
-          registerDishes(mapped);
-          setApiDishes(mapped);
-        } else {
-          const params = new URLSearchParams({ limit: '100' });
-          if (query.trim()) params.set('query', query.trim());
-          if (cuisine !== 'All') params.set('cuisine', cuisine);
-          const res = await twiggyApi.listRestaurants(params);
-          if (cancelled) return;
-          setApiRestaurants(res.items.map(mapBackendRestaurant));
+        const restParams = new URLSearchParams({
+          radius_km: String(NEARBY_RADIUS_KM),
+          limit: String(NEARBY_MAX_RESULTS),
+        });
+        if (activeLat != null && activeLng != null) {
+          restParams.set('lat', String(activeLat));
+          restParams.set('lng', String(activeLng));
+        } else if (selectedCity) {
+          restParams.set('city', selectedCity);
         }
+
+        const restRes = await twiggyApi.listRestaurants(restParams);
+        if (cancelled) return;
+        const nearbyRestaurants = restRes.items.map(mapBackendRestaurant);
+        const nearbyRestById = new Map(nearbyRestaurants.map((r) => [r.id, r]));
+
+        if (nearbyRestaurants.length === 0) {
+          const empty: CachedLocationData = { restaurants: [], dishes: [] };
+          locationCache.set(locationCacheKey, empty);
+          setApiRestaurants([]);
+          setApiDishes([]);
+          return;
+        }
+
+        const seenDishIds = new Set<string>();
+        const mappedDishes: Dish[] = [];
+
+        if (activeLat == null || activeLng == null) {
+          // City-based 10 km discovery: fetch paginated city dishes in at most a few calls
+          // and restrict strictly to restaurants inside the 10 km radius.
+          for (let page = 0; page < MAX_DISH_PAGES; page += 1) {
+            const offset = page * DISH_PAGE_LIMIT;
+            const dishParams = new URLSearchParams({
+              limit: String(DISH_PAGE_LIMIT),
+              offset: String(offset),
+              sort_by: 'rating',
+            });
+            if (selectedCity) dishParams.set('city', selectedCity);
+            const dishRes = await twiggyApi.searchDishes(dishParams);
+            if (cancelled) return;
+            for (const raw of dishRes.items) {
+              const rest = nearbyRestById.get(raw.restaurant_id);
+              if (!rest || seenDishIds.has(raw.id)) continue;
+              seenDishIds.add(raw.id);
+              mappedDishes.push(mapBackendDish(raw, rest));
+            }
+            if (dishRes.items.length < DISH_PAGE_LIMIT || offset + dishRes.items.length >= dishRes.total) {
+              break;
+            }
+          }
+        } else {
+          // GPS coordinate discovery: load menus strictly for the nearby 10 km restaurants
+          // in bounded batches to respect database pool limits.
+          for (let i = 0; i < nearbyRestaurants.length; i += MENU_BATCH_SIZE) {
+            const batch = nearbyRestaurants.slice(i, i + MENU_BATCH_SIZE);
+            const results = await Promise.allSettled(
+              batch.map((rest) => twiggyApi.getRestaurantMenu(rest.id)),
+            );
+            if (cancelled) return;
+            for (const res of results) {
+              if (res.status !== 'fulfilled') continue;
+              for (const raw of res.value.items) {
+                const rest = nearbyRestById.get(raw.restaurant_id);
+                if (!rest || seenDishIds.has(raw.id)) continue;
+                seenDishIds.add(raw.id);
+                mappedDishes.push(mapBackendDish(raw, rest));
+              }
+            }
+          }
+        }
+
+        if (cancelled) return;
+        const payload: CachedLocationData = {
+          restaurants: nearbyRestaurants,
+          dishes: mappedDishes,
+        };
+        locationCache.set(locationCacheKey, payload);
+        registerDishes(mappedDishes);
+        setApiRestaurants(nearbyRestaurants);
+        setApiDishes(mappedDishes);
       } catch (err) {
         if (!cancelled) {
           setErrorMsg(
             err instanceof APIRequestError
               ? err.message
-              : 'Could not load results from backend.',
+              : 'Could not load nearby results from backend.',
           );
+          setApiRestaurants([]);
+          setApiDishes([]);
         }
       } finally {
         if (!cancelled) setIsLoading(false);
       }
-    }, 180);
+    }
 
+    void loadNearbyCatalog();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
     };
-  }, [
-    cuisine,
-    getRestaurantById,
-    isBackendConnected,
-    jainOnly,
-    priceFilter,
-    query,
-    registerDishes,
-    spiceFilter,
-    tab,
-    vegFilter,
-  ]);
+  }, [activeLat, activeLng, isBackendConnected, locationCacheKey, registerDishes, selectedCity]);
 
   const filteredDishes = useMemo(() => {
-    const source = isBackendConnected ? (apiDishes ?? dishes) : dishes;
+    const source = isBackendConnected ? (apiDishes ?? []) : CURATED_FALLBACK_DISHES;
     const q = query.trim().toLowerCase();
-    return source.filter((d) => {
-      if (!isBackendConnected && q) {
-        const hay = `${d.name} ${d.description} ${d.restaurantName} ${d.cuisine}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      if (cuisine !== 'All' && d.cuisine.toLowerCase() !== cuisine.toLowerCase()) return false;
-      if (vegFilter !== 'all' && d.vegType !== vegFilter) return false;
-      if (jainOnly && !d.jainFriendly) return false;
-      if (priceFilter === 'under200' && d.price > 200) return false;
-      if (priceFilter === '200to350' && (d.price < 200 || d.price > 350)) return false;
-      if (priceFilter === 'above350' && d.price <= 350) return false;
-      if (spiceFilter === 'mild' && d.spiceLevel > 1) return false;
-      if (spiceFilter === 'medium' && (d.spiceLevel < 2 || d.spiceLevel > 3)) return false;
-      if (spiceFilter === 'spicy' && d.spiceLevel < 4) return false;
-      return true;
-    });
-  }, [apiDishes, cuisine, dishes, isBackendConnected, jainOnly, priceFilter, query, spiceFilter, vegFilter]);
+    const matched = source
+      .map((d) => {
+        const curatedImage = resolveCuratedImage(d);
+        if (!curatedImage) return null;
+        const rest = isBackendConnected ? undefined : getRestaurantById(d.restaurantId);
+        return {
+          ...d,
+          image: curatedImage,
+          ...(rest
+            ? {
+                restaurantName: rest.name,
+                cuisine: rest.cuisine,
+                category: rest.cuisine,
+                description: `Prepared fresh by ${rest.name} in ${rest.city}.`,
+              }
+            : {}),
+        };
+      })
+      .filter((d): d is Dish => {
+        if (!d) return false;
+        if (q) {
+          const hay = `${d.name} ${d.description} ${d.restaurantName} ${d.cuisine}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        if (cuisine !== 'All' && d.cuisine.toLowerCase() !== cuisine.toLowerCase()) return false;
+        if (vegFilter !== 'all' && d.vegType !== vegFilter) return false;
+        if (jainOnly && !d.jainFriendly) return false;
+        if (priceFilter === 'under200' && d.price > 200) return false;
+        if (priceFilter === '200to350' && (d.price < 200 || d.price > 350)) return false;
+        if (priceFilter === 'above350' && d.price <= 350) return false;
+        if (spiceFilter === 'mild' && d.spiceLevel > 1) return false;
+        if (spiceFilter === 'medium' && (d.spiceLevel < 2 || d.spiceLevel > 3)) return false;
+        if (spiceFilter === 'spicy' && d.spiceLevel < 4) return false;
+        return true;
+      });
+    return deduplicateByBaseDish(matched);
+  }, [apiDishes, cuisine, getRestaurantById, isBackendConnected, jainOnly, priceFilter, query, spiceFilter, vegFilter]);
 
   const filteredRestaurants = useMemo(() => {
-    const source = isBackendConnected ? (apiRestaurants ?? restaurants) : restaurants;
+    const source = isBackendConnected ? (apiRestaurants ?? []) : restaurants;
     const q = query.trim().toLowerCase();
     return source.filter((r) => {
-      if (!isBackendConnected && q) {
+      if (q) {
         const hay = `${r.name} ${r.description} ${r.cuisines.join(' ')} ${r.area}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -157,6 +319,8 @@ export function ExplorePage() {
       return true;
     });
   }, [apiRestaurants, cuisine, isBackendConnected, query, restaurants]);
+
+  const activeLabel = activeDestination?.city || location;
 
   const resetFilters = () => {
     setQuery('');
@@ -179,7 +343,9 @@ export function ExplorePage() {
     <div className="space-y-7 pb-6">
       <div>
         <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-orange-brand">
-          Curated discovery
+          {isBackendConnected
+            ? `Curated discovery · Within ${NEARBY_RADIUS_KM} km of ${activeLabel}`
+            : 'Curated discovery'}
         </p>
         <h1 className="font-serif text-[34px] font-bold tracking-[-0.02em] text-charcoal sm:text-[42px]">
           Explore <span className="italic text-forest">flavours</span>

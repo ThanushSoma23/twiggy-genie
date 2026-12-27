@@ -1,3 +1,8 @@
+import {
+  getCuratedDishImage,
+  getCuratedDishImageByName,
+  getCuratedRestaurantImage,
+} from '../data/curatedDishes';
 import { IS_SUPABASE_AUTH_CONFIGURED, supabase } from './supabaseClient';
 import {
   AllergenSeverity,
@@ -413,7 +418,8 @@ export function normalizeCityForBackend(rawCity: string): string {
 }
 
 export function mapBackendRestaurant(raw: BackendRestaurant): Restaurant {
-  const image = pickCuisineImage(raw.cuisine, raw.id);
+  const image =
+    getCuratedRestaurantImage(raw.id, raw.cuisine) ?? pickCuisineImage(raw.cuisine, raw.id);
   const priceBand = Math.min(4, Math.max(1, Number(raw.price_band) || 2)) as 1 | 2 | 3 | 4;
   return {
     id: raw.id,
@@ -456,7 +462,10 @@ export function mapBackendDish(raw: BackendDish, restaurant?: Restaurant): Dish 
     description: restaurant
       ? `Prepared fresh by ${restaurant.name} in ${restaurant.city}.`
       : `Freshly prepared dish (${raw.id}).`,
-    image: pickDishImage(raw.name, cuisine, raw.id),
+    image:
+      getCuratedDishImage(raw.id) ??
+      getCuratedDishImageByName(raw.name) ??
+      pickDishImage(raw.name, cuisine, raw.id),
     cuisine,
     vegType: raw.veg_type,
     jainFriendly: Boolean(raw.jain_friendly),
