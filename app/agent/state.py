@@ -132,6 +132,8 @@ class ConversationConstraints:
         return {
             "city": self.city,
             "delivery_address": self.delivery_address,
+            "delivery_lat": self.delivery_lat,
+            "delivery_lng": self.delivery_lng,
             "diet_type": self.diet_type,
             "profile_diet_type": self.profile_diet_type,
             "explore_mode": self.explore_mode,
@@ -233,15 +235,31 @@ def merge_constraints(
     ):
         new_min_spice = None
 
+    cleaned_city = city.strip() if city and city.strip() else None
+    city_changed = (
+        cleaned_city is not None
+        and existing.city is not None
+        and cleaned_city.lower() != existing.city.lower()
+    )
+    if delivery_lat is not None and delivery_lng is not None:
+        new_lat: float | None = delivery_lat
+        new_lng: float | None = delivery_lng
+    elif city_changed:
+        new_lat = None
+        new_lng = None
+    else:
+        new_lat = existing.delivery_lat
+        new_lng = existing.delivery_lng
+
     return ConversationConstraints(
-        city=city.strip() if city and city.strip() else existing.city,
+        city=cleaned_city if cleaned_city is not None else existing.city,
         delivery_address=(
             delivery_address.strip()
             if delivery_address and delivery_address.strip()
             else existing.delivery_address
         ),
-        delivery_lat=delivery_lat if delivery_lat is not None else existing.delivery_lat,
-        delivery_lng=delivery_lng if delivery_lng is not None else existing.delivery_lng,
+        delivery_lat=new_lat,
+        delivery_lng=new_lng,
         diet_type=new_diet,
         profile_diet_type=existing.profile_diet_type,
         profile_excluded_allergens=list(existing.profile_excluded_allergens),

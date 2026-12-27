@@ -74,6 +74,9 @@ def preview_order(
         diet_type=diet_type,
         excluded_allergens=allergens,
         budget_limit=payload.budget_limit,
+        destinations=(
+            [d.model_dump() for d in payload.destinations] if payload.destinations else None
+        ),
     )
     session.commit()
     return OrderPreviewResponse(

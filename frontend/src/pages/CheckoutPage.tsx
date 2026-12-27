@@ -26,6 +26,8 @@ export function CheckoutPage() {
     isBackendConnected,
     isLoadingCatalog,
     getRestaurantById,
+    deliveryDestinations,
+    updateDeliveryDestinationAddress,
     cart,
     cartRestaurantName,
     subtotal,
@@ -296,11 +298,68 @@ export function CheckoutPage() {
             </div>
           </section>
 
+          {/* Delivery destinations */}
+          {(() => {
+            const activeDestIds = Array.from(
+              new Set(cart.map((i) => i.destinationId || deliveryDestinations[0]?.id || 'dest-primary')),
+            );
+            if (activeDestIds.length <= 1) return null;
+            return (
+              <section className="space-y-3 rounded-3xl border border-cream-border bg-cream-card p-6 shadow-card">
+                <h2 className="flex items-center gap-2 font-serif text-xl font-semibold text-charcoal">
+                  <MapPin className="h-5 w-5 text-orange-brand" />
+                  Combined checkout ({activeDestIds.length} destinations)
+                </h2>
+                <p className="text-xs text-charcoal-muted">
+                  Each destination receives its own address-linked order under one combined checkout.
+                </p>
+                {activeDestIds.map((destId, idx) => {
+                  const dest = deliveryDestinations.find((d) => d.id === destId);
+                  if (!dest) return null;
+                  const destItems = cart.filter(
+                    (i) => (i.destinationId || deliveryDestinations[0]?.id || 'dest-primary') === destId,
+                  );
+                  const destSub = destItems.reduce(
+                    (sum, i) => sum + i.dish.price * i.quantity,
+                    0,
+                  );
+                  return (
+                    <div
+                      key={destId}
+                      className="space-y-2 rounded-2xl border border-cream-border bg-white p-4"
+                    >
+                      <div className="flex items-center justify-between text-xs font-semibold text-charcoal">
+                        <span>
+                          Order Group {idx + 1}: {dest.label} ({dest.city})
+                        </span>
+                        <span>{formatINR(destSub)}</span>
+                      </div>
+                      <input
+                        type="text"
+                        value={dest.isPrimary ? address : dest.address}
+                        onChange={(e) => {
+                          if (dest.isPrimary) {
+                            setAddress(e.target.value);
+                          } else {
+                            updateDeliveryDestinationAddress(dest.id, e.target.value);
+                          }
+                          if (preview) setPreview(null);
+                        }}
+                        placeholder={`Full delivery address in ${dest.city}...`}
+                        className="w-full rounded-xl border border-cream-border px-3 py-2 text-xs text-charcoal focus:border-orange-brand/50 focus:outline-none"
+                      />
+                    </div>
+                  );
+                })}
+              </section>
+            );
+          })()}
+
           {preview && (
             <section className="rounded-2xl border border-forest/25 bg-forest/5 p-4 text-xs text-charcoal-soft">
               <p className="font-semibold text-charcoal">
                 {preview.is_multi_restaurant && preview.orders && preview.orders.length > 1
-                  ? `Multi-restaurant preview ready · ${preview.orders.length} separate orders (${preview.orders.map((o) => o.order.order_number).join(', ')})`
+                  ? `Combined preview ready · ${preview.orders.length} separate orders (${preview.orders.map((o) => o.order.order_number).join(', ')})`
                   : `Order preview ready · ${preview.order.order_number}`}
               </p>
               <p className="mt-1">

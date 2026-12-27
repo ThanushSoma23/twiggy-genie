@@ -28,6 +28,7 @@ class RestaurantCreate(RestaurantBase):
 class RestaurantRead(RestaurantBase):
     model_config = ConfigDict(from_attributes=True)
 
+    distance_km: float | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -37,6 +38,9 @@ class RestaurantListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+    radius_km: float | None = None
+    reference_lat: float | None = None
+    reference_lng: float | None = None
 
 
 class RestaurantDetailResponse(RestaurantRead):

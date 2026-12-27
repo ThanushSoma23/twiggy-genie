@@ -43,6 +43,7 @@ class DishRepository:
         self,
         *,
         restaurant_id: str | None = None,
+        restaurant_ids: Sequence[str] | None = None,
         city: str | None = None,
         only_open_restaurants: bool = False,
         veg_type: str | None = None,
@@ -57,6 +58,8 @@ class DishRepository:
         limit: int | None = 50,
         offset: int = 0,
     ) -> tuple[Sequence[Dish], int]:
+        if restaurant_ids is not None and len(restaurant_ids) == 0:
+            return [], 0
         filters: list[ColumnElement[bool]] = []
         needs_restaurant_join = bool(city) or only_open_restaurants
 
@@ -64,6 +67,8 @@ class DishRepository:
             filters.append(Dish.is_available.is_(True))
         if restaurant_id:
             filters.append(Dish.restaurant_id == restaurant_id)
+        if restaurant_ids is not None:
+            filters.append(Dish.restaurant_id.in_(list(restaurant_ids)))
         if city:
             filters.append(func.lower(Restaurant.city) == city.strip().lower())
         if only_open_restaurants:

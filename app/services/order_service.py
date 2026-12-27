@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -40,7 +41,7 @@ from app.repositories.order_repository import OrderRepository
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.schemas.common import DietType
 from app.services.cart_service import CartLineSummary, CartService
-from app.services.eta_service import ETAResult, ETAService
+from app.services.eta_service import ETAResult, ETAService, haversine_km
 from app.services.restaurant_service import RestaurantService
 from app.services.safety_service import SafetyService
 
@@ -147,6 +148,7 @@ class OrderService:
         diet_type: DietType | str | None = None,
         excluded_allergens: Sequence[str] | None = None,
         budget_limit: Decimal | None = None,
+        destinations: Sequence[dict[str, Any]] | None = None,
     ) -> OrderPreviewResult:
         """Revalidate the cart and create a `pending_confirmation` preview snapshot.
 
@@ -182,20 +184,104 @@ class OrderService:
                 raise BudgetExceededError(message)
             raise ValidationError(message)
 
-        # Group validated lines by restaurant_id (deterministic order).
+        # Group validated lines by (destination_index, restaurant_id) deterministically.
         rest_by_id = {rest.id: rest for rest in validation.restaurants}
-        lines_by_rest: dict[str, list[CartLineSummary]] = {}
-        for line in validation.lines:
-            lines_by_rest.setdefault(line.restaurant_id, []).append(line)
+        line_by_dish_id = {line.dish_id: line for line in validation.lines}
+        grouped_specs: list[
+            tuple[
+                str | None,
+                str | None,
+                str,
+                float | None,
+                float | None,
+                str,
+                list[CartLineSummary],
+            ]
+        ] = []
 
-        ordered_rids = sorted(lines_by_rest.keys())
-        is_multi = len(ordered_rids) > 1
+        if destinations:
+            seen_dishes: set[str] = set()
+            for dest_idx, dest in enumerate(destinations):
+                d_addr = str(dest.get("delivery_address") or "").strip()
+                if not d_addr:
+                    raise ValidationError("Each delivery destination requires a delivery_address.")
+                d_lat = dest.get("delivery_lat")
+                d_lng = dest.get("delivery_lng")
+                if (d_lat is None) != (d_lng is None):
+                    raise ValidationError(
+                        "Provide both delivery_lat and delivery_lng for each destination, "
+                        "or neither."
+                    )
+                d_id = str(dest.get("destination_id") or f"dest-{dest_idx + 1}").strip()
+                d_label = str(dest.get("label") or f"Destination {dest_idx + 1}").strip()
+                dish_ids = [
+                    str(did).strip()
+                    for did in (dest.get("dish_ids") or [])
+                    if str(did).strip()
+                ]
+                if not dish_ids:
+                    raise ValidationError(
+                        f"Delivery destination '{d_label}' must include at least one dish."
+                    )
+                by_rest: dict[str, list[CartLineSummary]] = {}
+                for did in dish_ids:
+                    if did in seen_dishes:
+                        raise ValidationError(
+                            f"Dish '{did}' cannot be assigned to multiple delivery destinations."
+                        )
+                    line = line_by_dish_id.get(did)
+                    if line is None:
+                        raise ValidationError(
+                            f"Dish '{did}' is not in the active cart for this user."
+                        )
+                    seen_dishes.add(did)
+                    rest_obj = rest_by_id[line.restaurant_id]
+                    if d_lat is not None and d_lng is not None:
+                        dist_km = haversine_km(
+                            float(d_lat),
+                            float(d_lng),
+                            rest_obj.lat,
+                            rest_obj.lng,
+                        )
+                        if dist_km > 10.0:
+                            raise ValidationError(
+                                f"Restaurant '{rest_obj.name}' ({dist_km:.1f} km away) is outside "
+                                f"the 10 km delivery radius for '{d_label}'."
+                            )
+                    by_rest.setdefault(line.restaurant_id, []).append(line)
+                for rid in sorted(by_rest.keys()):
+                    grouped_specs.append((d_id, d_label, d_addr, d_lat, d_lng, rid, by_rest[rid]))
+
+            unassigned = set(line_by_dish_id.keys()) - seen_dishes
+            if unassigned:
+                raise ValidationError(
+                    "Every cart item must be assigned to a delivery destination. "
+                    f"Unassigned dishes: {', '.join(sorted(unassigned))}."
+                )
+        else:
+            lines_by_rest: dict[str, list[CartLineSummary]] = {}
+            for line in validation.lines:
+                lines_by_rest.setdefault(line.restaurant_id, []).append(line)
+            for rid in sorted(lines_by_rest.keys()):
+                grouped_specs.append(
+                    (
+                        None,
+                        None,
+                        cleaned_address,
+                        delivery_lat,
+                        delivery_lng,
+                        rid,
+                        lines_by_rest[rid],
+                    )
+                )
+
+        is_multi = len(grouped_specs) > 1
         checkout_group_id = uuid.uuid4().hex
 
         combined_subtotal = _money(
             sum((_money(line.line_total) for line in validation.lines), Decimal("0.00"))
         )
-        combined_delivery_fee = _money(self.default_delivery_fee * len(ordered_rids))
+        combined_delivery_fee = _money(self.default_delivery_fee * len(grouped_specs))
         combined_tax = _money(combined_subtotal * self.tax_rate)
         combined_total = _money(combined_subtotal + combined_delivery_fee + combined_tax)
         requires_high_value = combined_total > self.high_value_threshold
@@ -204,9 +290,16 @@ class OrderService:
         primary_raw_token = generate_confirmation_token()
         group_results: list[OrderPreviewGroupResult] = []
 
-        for idx, rid in enumerate(ordered_rids):
+        for idx, (
+            dest_id,
+            dest_label,
+            dest_addr,
+            dest_lat,
+            dest_lng,
+            rid,
+            group_lines,
+        ) in enumerate(grouped_specs):
             restaurant = rest_by_id[rid]
-            group_lines = lines_by_rest[rid]
             group_subtotal = _money(
                 sum((_money(line.line_total) for line in group_lines), Decimal("0.00"))
             )
@@ -214,12 +307,12 @@ class OrderService:
             group_tax = _money(group_subtotal * self.tax_rate)
             group_total = _money(group_subtotal + group_delivery_fee + group_tax)
             prep_times = [line.prep_minutes for line in group_lines]
-            if delivery_lat is not None and delivery_lng is not None:
+            if dest_lat is not None and dest_lng is not None:
                 eta = self.eta_service.calculate_delivery_eta(
                     restaurant,
                     prep_times,
-                    delivery_lat,
-                    delivery_lng,
+                    float(dest_lat),
+                    float(dest_lng),
                 )
             else:
                 eta = self.eta_service.prep_only_provisional_eta(prep_times)
@@ -240,9 +333,9 @@ class OrderService:
                 delivery_fee=group_delivery_fee,
                 tax=group_tax,
                 total_amount=group_total,
-                delivery_address=cleaned_address,
-                delivery_lat=delivery_lat,
-                delivery_lng=delivery_lng,
+                delivery_address=dest_addr,
+                delivery_lat=dest_lat,
+                delivery_lng=dest_lng,
                 eta_minutes=eta.total_eta_minutes,
                 eta_is_provisional=eta.is_provisional,
                 confirmation_token=hash_token(raw_token),
@@ -257,7 +350,9 @@ class OrderService:
                     "requires_high_value_confirmation": requires_high_value,
                     "high_value_threshold": str(self.high_value_threshold),
                     "checkout_group_id": checkout_group_id,
-                    "checkout_group_size": len(ordered_rids),
+                    "checkout_group_size": len(grouped_specs),
+                    "destination_id": dest_id,
+                    "destination_label": dest_label,
                     "combined_total_amount": str(combined_total),
                     "eta_provider": eta.provider_name,
                     "eta_label": eta.estimate_label,
@@ -475,12 +570,12 @@ class OrderService:
             )
 
         now = utcnow()
-        for grp_order in group_orders:
+        for grp_idx, grp_order in enumerate(group_orders):
             grp_order.status = "confirmed"
             grp_order.idempotency_key = (
                 cleaned_idem
                 if grp_order.id == order.id
-                else f"{cleaned_idem[:112]}:{grp_order.restaurant_id}"
+                else f"{cleaned_idem[:104]}:{grp_idx}:{grp_order.restaurant_id}"
             )
             grp_order.high_value_confirmed = bool(high_value_confirmed)
             grp_order.confirmed_at = now

@@ -32,25 +32,49 @@ def list_restaurants(
     price_band: int | None = Query(default=None, ge=1, le=4),
     min_rating: float | None = Query(default=None, ge=0.0, le=5.0),
     query: str | None = Query(default=None, description="Search by restaurant name substring."),
+    lat: float | None = Query(default=None, ge=-90.0, le=90.0, description="User latitude."),
+    lng: float | None = Query(default=None, ge=-180.0, le=180.0, description="User longitude."),
+    radius_km: float | None = Query(
+        default=None,
+        gt=0,
+        le=100,
+        description="Nearby search radius in km (results sorted closest first, max 25).",
+    ),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     service: RestaurantService = Depends(get_restaurant_service),
 ) -> RestaurantListResponse:
-    items, total = service.list_restaurants(
+    items_with_dist, total, ref_lat, ref_lng = service.list_restaurants_nearby(
         city=city,
         cuisine=cuisine,
         is_open=is_open,
         price_band=price_band,
         min_rating=min_rating,
         query=query,
+        lat=lat,
+        lng=lng,
+        radius_km=radius_km,
         limit=limit,
         offset=offset,
     )
+    effective_radius = (
+        radius_km
+        if radius_km is not None
+        else (10.0 if (lat is not None and lng is not None) else None)
+    )
+    serialized: list[RestaurantRead] = []
+    for item, dist in items_with_dist:
+        dto = RestaurantRead.model_validate(item)
+        dto.distance_km = dist
+        serialized.append(dto)
     return RestaurantListResponse(
-        items=[RestaurantRead.model_validate(item) for item in items],
+        items=serialized,
         total=total,
-        limit=limit,
+        limit=min(limit, 25) if effective_radius is not None else limit,
         offset=offset,
+        radius_km=effective_radius,
+        reference_lat=ref_lat,
+        reference_lng=ref_lng,
     )
 
 

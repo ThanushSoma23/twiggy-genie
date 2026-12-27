@@ -20,6 +20,8 @@ class ChatRequest(BaseModel):
     session_id: str | None = Field(default=None, max_length=128)
     city: str | None = Field(default=None, max_length=100)
     delivery_address: str | None = Field(default=None, max_length=500)
+    delivery_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    delivery_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
     diet_type: DietType | None = None
     explore_mode: ExploreMode | None = Field(
         default=None,

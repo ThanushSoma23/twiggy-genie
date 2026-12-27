@@ -31,7 +31,15 @@ import {
   twiggyApi,
 } from '../services/apiClient';
 import { IS_SUPABASE_AUTH_CONFIGURED, supabase } from '../services/supabaseClient';
-import { CartItem, ChatMessage, DemoOrder, Dish, Restaurant, UserProfile } from '../types';
+import {
+  CartItem,
+  ChatMessage,
+  DeliveryDestination,
+  DemoOrder,
+  Dish,
+  Restaurant,
+  UserProfile,
+} from '../types';
 
 export interface AuthUserSummary {
   id: string;
@@ -59,6 +67,8 @@ const STORAGE_KEYS = {
   profile: 'twiggy_genie_demo_profile_v1',
   orders: 'twiggy_genie_demo_orders_v1',
   location: 'twiggy_genie_demo_location_v1',
+  destinations: 'twiggy_genie_destinations_v1',
+  cartDestinations: 'twiggy_genie_cart_destinations_v1',
   chat: 'twiggy_genie_demo_chat_v1',
   chatConversationId: 'twiggy_genie_chat_conversation_id_v1',
 };
@@ -240,6 +250,22 @@ interface AppContextValue {
   availableLocations: string[];
   availableCuisines: string[];
   setLocation: (loc: string) => void;
+  deliveryDestinations: DeliveryDestination[];
+  activeDestinationId: string;
+  activeDestination: DeliveryDestination | null;
+  setActiveDestination: (id: string) => void;
+  addDeliveryDestination: (input: {
+    label: string;
+    city: string;
+    address?: string;
+    lat?: number | null;
+    lng?: number | null;
+  }) => DeliveryDestination;
+  updateDeliveryDestinationAddress: (id: string, address: string) => void;
+  assignCartItemDestination: (dishId: string, destinationId: string) => void;
+  userGpsCoords: { lat: number; lng: number } | null;
+  gpsStatus: 'idle' | 'granted' | 'denied' | 'unavailable';
+  requestGpsLocation: () => void;
   globalSearch: string;
   setGlobalSearch: (q: string) => void;
   restaurants: Restaurant[];
@@ -296,6 +322,21 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       IS_BACKEND_CONFIGURED ? 'Bengaluru' : LOCATIONS[0],
     ),
   );
+  const [deliveryDestinations, setDeliveryDestinations] = useState<DeliveryDestination[]>(() => {
+    const saved = loadFromStorage<DeliveryDestination[]>(STORAGE_KEYS.destinations, []);
+    if (saved.length > 0) return saved;
+    const initCity = loadFromStorage(
+      STORAGE_KEYS.location,
+      IS_BACKEND_CONFIGURED ? 'Bengaluru' : LOCATIONS[0],
+    );
+    return [{ id: 'dest-primary', label: 'My location', city: initCity, address: '', isPrimary: true }];
+  });
+  const [activeDestinationId, setActiveDestinationId] = useState<string>('dest-primary');
+  const [cartItemDestinations, setCartItemDestinations] = useState<Record<string, string>>(() =>
+    loadFromStorage<Record<string, string>>(STORAGE_KEYS.cartDestinations, {}),
+  );
+  const [userGpsCoords, setUserGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<'idle' | 'granted' | 'denied' | 'unavailable'>('idle');
   const [globalSearch, setGlobalSearch] = useState('');
 
   const [restaurants, setRestaurants] = useState<Restaurant[]>(
@@ -378,6 +419,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   // Persist demo state only when running in local demo mode.
   useEffect(() => saveToStorage(STORAGE_KEYS.location, location), [location]);
+  useEffect(
+    () => saveToStorage(STORAGE_KEYS.destinations, deliveryDestinations),
+    [deliveryDestinations],
+  );
+  useEffect(
+    () => saveToStorage(STORAGE_KEYS.cartDestinations, cartItemDestinations),
+    [cartItemDestinations],
+  );
   useEffect(() => {
     if (!IS_BACKEND_CONFIGURED) saveToStorage(STORAGE_KEYS.cart, cart);
   }, [cart]);
@@ -477,7 +526,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         );
       }
 
-      setCart(mapBackendCartItems(summary, dishesByIdRef.current, restaurantsByIdRef.current));
+      setCart(
+        mapBackendCartItems(summary, dishesByIdRef.current, restaurantsByIdRef.current).map(
+          (item) => ({
+            ...item,
+            destinationId: cartItemDestinations[item.dish.id] || activeDestinationId || 'dest-primary',
+          }),
+        ),
+      );
       setBackendSubtotal(Number(summary.subtotal));
       setBackendCartRestaurantId(summary.cart.restaurant_id);
       setCartValidationErrors(summary.validation_errors ?? []);
@@ -823,10 +879,101 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return Array.from(new Set(restaurants.map((r) => r.cuisine))).sort();
   }, [restaurants]);
 
+  const activeDestination = useMemo(
+    () =>
+      deliveryDestinations.find((d) => d.id === activeDestinationId) ??
+      deliveryDestinations[0] ??
+      null,
+    [activeDestinationId, deliveryDestinations],
+  );
+
+  const setActiveDestination = useCallback(
+    (id: string) => {
+      const target = deliveryDestinations.find((d) => d.id === id);
+      if (!target) return;
+      setActiveDestinationId(id);
+      setLocationState(target.city);
+      showToast(`Browsing near ${target.label} (${target.city}). Cart items kept.`, 'info');
+    },
+    [deliveryDestinations, showToast],
+  );
+
+  const addDeliveryDestination = useCallback(
+    (input: {
+      label: string;
+      city: string;
+      address?: string;
+      lat?: number | null;
+      lng?: number | null;
+    }): DeliveryDestination => {
+      const cleanedCity = normalizeCityForBackend(input.city) || input.city.trim();
+      const next: DeliveryDestination = {
+        id: `dest-${Date.now().toString(36)}`,
+        label: input.label.trim() || `Destination (${cleanedCity})`,
+        city: cleanedCity,
+        address: (input.address ?? '').trim(),
+        lat: input.lat ?? null,
+        lng: input.lng ?? null,
+        isPrimary: false,
+      };
+      setDeliveryDestinations((prev) => [...prev, next]);
+      setActiveDestinationId(next.id);
+      setLocationState(cleanedCity);
+      showToast(`Added destination: ${next.label} (${next.city}).`, 'info');
+      return next;
+    },
+    [showToast],
+  );
+
+  const updateDeliveryDestinationAddress = useCallback((id: string, address: string) => {
+    setDeliveryDestinations((prev) =>
+      prev.map((d) => (d.id === id ? { ...d, address } : d)),
+    );
+  }, []);
+
+  const assignCartItemDestination = useCallback((dishId: string, destinationId: string) => {
+    setCartItemDestinations((prev) => ({ ...prev, [dishId]: destinationId }));
+    setCart((prev) =>
+      prev.map((item) =>
+        item.dish.id === dishId ? { ...item, destinationId } : item,
+      ),
+    );
+  }, []);
+
+  const requestGpsLocation = useCallback(() => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsStatus('unavailable');
+      showToast('GPS is unavailable in this browser. Using selected city.', 'info');
+      return;
+    }
+    if (gpsStatus === 'denied') return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setUserGpsCoords(coords);
+        setGpsStatus('granted');
+        setDeliveryDestinations((prev) =>
+          prev.map((d) => (d.isPrimary ? { ...d, lat: coords.lat, lng: coords.lng } : d)),
+        );
+        showToast('Using your current GPS location for nearby kitchens.');
+      },
+      () => {
+        setGpsStatus('denied');
+        showToast('Location access denied. Using your manually selected city.', 'info');
+      },
+      { timeout: 8000, maximumAge: 300000 },
+    );
+  }, [gpsStatus, showToast]);
+
   const setLocation = useCallback(
     (loc: string) => {
-      setLocationState(loc);
-      showToast(`Delivering to ${loc}`, 'info');
+      const cleaned = normalizeCityForBackend(loc) || loc;
+      setLocationState(cleaned);
+      setDeliveryDestinations((prev) =>
+        prev.map((d) => (d.isPrimary ? { ...d, city: cleaned, lat: null, lng: null } : d)),
+      );
+      setActiveDestinationId('dest-primary');
+      showToast(`Delivering to ${cleaned}. Existing cart items kept.`, 'info');
     },
     [showToast],
   );
@@ -880,6 +1027,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (!requireAuthForAction()) return;
+      const targetDestId = activeDestinationId || 'dest-primary';
+      setCartItemDestinations((prev) =>
+        prev[dish.id] ? prev : { ...prev, [dish.id]: targetDestId },
+      );
       dishesByIdRef.current.set(dish.id, dish);
       setIsCartBusy(true);
       try {
@@ -1079,13 +1230,42 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     [cart, deliveryFee, showToast, subtotal, tax, totalAmount],
   );
 
-  const previewOrder = useCallback(async (deliveryAddress: string) => {
-    const preview = await twiggyApi.previewOrder({
-      delivery_address: deliveryAddress,
-    });
-    if (preview.safety_disclaimer) setSafetyDisclaimer(preview.safety_disclaimer);
-    return preview;
-  }, []);
+  const previewOrder = useCallback(
+    async (deliveryAddress: string) => {
+      const destIds = new Set(
+        cart.map((item) => item.destinationId || cartItemDestinations[item.dish.id] || 'dest-primary'),
+      );
+      const isMultiDest = destIds.size > 1;
+      const destPayload = isMultiDest
+        ? Array.from(destIds).map((did) => {
+            const dest = deliveryDestinations.find((d) => d.id === did);
+            const items = cart.filter(
+              (item) =>
+                (item.destinationId || cartItemDestinations[item.dish.id] || 'dest-primary') === did,
+            );
+            const resolvedAddr =
+              dest?.address?.trim() ||
+              (dest?.isPrimary ? deliveryAddress : '') ||
+              `${dest?.city || location} delivery address`;
+            return {
+              destination_id: did,
+              label: dest?.label || dest?.city || 'Destination',
+              delivery_address: resolvedAddr,
+              delivery_lat: dest?.lat ?? null,
+              delivery_lng: dest?.lng ?? null,
+              dish_ids: items.map((i) => i.dish.id),
+            };
+          })
+        : undefined;
+      const preview = await twiggyApi.previewOrder({
+        delivery_address: deliveryAddress,
+        destinations: destPayload,
+      });
+      if (preview.safety_disclaimer) setSafetyDisclaimer(preview.safety_disclaimer);
+      return preview;
+    },
+    [cart, cartItemDestinations, deliveryDestinations, location],
+  );
 
   const confirmOrder = useCallback(
     async (params: ConfirmOrderParams): Promise<DemoOrder> => {
@@ -1190,11 +1370,26 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setChatMessages((prev) => [...prev, userMsg]);
       setIsSendingChat(true);
       try {
+        const selectedCity = normalizeCityForBackend(activeDestination?.city || location) || null;
+        const hasDestCoords = activeDestination?.lat != null && activeDestination?.lng != null;
+        const useGps = !hasDestCoords && userGpsCoords != null && gpsStatus === 'granted' && Boolean(activeDestination?.isPrimary);
+        const deliveryLat = hasDestCoords
+          ? activeDestination!.lat!
+          : useGps
+            ? userGpsCoords!.lat
+            : null;
+        const deliveryLng = hasDestCoords
+          ? activeDestination!.lng!
+          : useGps
+            ? userGpsCoords!.lng
+            : null;
         const response = await twiggyApi.chat({
           message: cleaned,
           conversation_id: conversationId,
-          city: normalizeCityForBackend(location) || null,
-          delivery_address: profile.defaultAddress.trim() || null,
+          city: selectedCity,
+          delivery_address: activeDestination?.address?.trim() || profile.defaultAddress.trim() || null,
+          delivery_lat: deliveryLat,
+          delivery_lng: deliveryLng,
           explore_mode: chatExploreMode,
         });
         setConversationId(response.conversation_id);
@@ -1243,13 +1438,16 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [
+      activeDestination,
       applyCartSummary,
       chatExploreMode,
       conversationId,
+      gpsStatus,
       location,
       profile,
       requireAuthForAction,
       showToast,
+      userGpsCoords,
     ],
   );
 
@@ -1283,6 +1481,16 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       availableLocations,
       availableCuisines,
       setLocation,
+      deliveryDestinations,
+      activeDestinationId,
+      activeDestination,
+      setActiveDestination,
+      addDeliveryDestination,
+      updateDeliveryDestinationAddress,
+      assignCartItemDestination,
+      userGpsCoords,
+      gpsStatus,
+      requestGpsLocation,
       globalSearch,
       setGlobalSearch,
       restaurants,
@@ -1330,8 +1538,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       dismissToast,
     }),
     [
+      activeDestination,
+      activeDestinationId,
+      addDeliveryDestination,
       addToCart,
       anonymousAuthDisabled,
+      assignCartItemDestination,
       authModalMode,
       authModalOpen,
       authUser,
@@ -1348,11 +1560,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       clearCart,
       closeAuthModal,
       confirmOrder,
+      deliveryDestinations,
       deliveryFee,
       dishes,
       dismissToast,
       getRestaurantById,
       globalSearch,
+      gpsStatus,
       isAuthConfigured,
       isAuthReady,
       isCartBusy,
@@ -1373,10 +1587,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       registerDishes,
       removeFromCart,
       reorder,
+      requestGpsLocation,
       resetChat,
       restaurants,
       safetyDisclaimer,
       sendChatMessage,
+      setActiveDestination,
       setChatExploreMode,
       setLocation,
       showToast,
@@ -1387,6 +1603,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       tax,
       toast,
       totalAmount,
+      updateDeliveryDestinationAddress,
       updateProfile,
       updateQuantity,
     ],

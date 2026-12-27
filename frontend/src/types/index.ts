@@ -56,10 +56,21 @@ export interface Dish {
   isRecentlyAdded?: boolean;
 }
 
+export interface DeliveryDestination {
+  id: string;
+  label: string;
+  city: string;
+  address: string;
+  lat?: number | null;
+  lng?: number | null;
+  isPrimary?: boolean;
+}
+
 export interface CartItem {
   itemId?: string;
   dish: Dish;
   quantity: number;
+  destinationId?: string;
 }
 
 export interface AllergenPreference {

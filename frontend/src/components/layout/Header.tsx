@@ -1,4 +1,4 @@
-import { ChevronDown, MapPin, Menu, Search, ShoppingBag } from 'lucide-react';
+import { ChevronDown, MapPin, Menu, Plus, Search, ShoppingBag } from 'lucide-react';
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAppState } from '../../context/AppContext';
@@ -17,12 +17,22 @@ export function Header({ onOpenMenu }: HeaderProps) {
     location,
     availableLocations,
     setLocation,
+    deliveryDestinations,
+    activeDestinationId,
+    setActiveDestination,
+    addDeliveryDestination,
+    gpsStatus,
+    requestGpsLocation,
     globalSearch,
     setGlobalSearch,
     cartCount,
     profile,
   } = useAppState();
   const [locOpen, setLocOpen] = useState(false);
+  const [addingDest, setAddingDest] = useState(false);
+  const [newDestLabel, setNewDestLabel] = useState('');
+  const [newDestCity, setNewDestCity] = useState('Hyderabad');
+  const [newDestAddr, setNewDestAddr] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const locRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
@@ -97,10 +107,26 @@ export function Header({ onOpenMenu }: HeaderProps) {
             </button>
 
             {locOpen && (
-              <div className="absolute left-0 top-full z-40 mt-2 w-64 overflow-hidden rounded-2xl border border-cream-border bg-white py-2 shadow-card-hover">
+              <div className="absolute left-0 top-full z-40 mt-2 w-72 overflow-hidden rounded-2xl border border-cream-border bg-white py-2 shadow-card-hover">
                 <p className="px-4 py-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-charcoal-muted">
-                  Choose delivery area
+                  Choose delivery area (10 km)
                 </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestGpsLocation();
+                    setLocOpen(false);
+                  }}
+                  disabled={gpsStatus === 'denied' || gpsStatus === 'unavailable'}
+                  className="flex w-full items-center gap-2.5 border-b border-cream-border/60 px-4 py-2 text-left text-xs font-semibold text-forest transition hover:bg-cream disabled:opacity-50"
+                >
+                  <MapPin className="h-3.5 w-3.5 shrink-0 text-orange-brand" />
+                  {gpsStatus === 'granted'
+                    ? 'GPS location active'
+                    : gpsStatus === 'denied'
+                      ? 'GPS blocked — choose city below'
+                      : 'Use my current GPS location'}
+                </button>
                 {availableLocations.map((loc) => (
                   <button
                     key={loc}
@@ -109,7 +135,7 @@ export function Header({ onOpenMenu }: HeaderProps) {
                       setLocation(loc);
                       setLocOpen(false);
                     }}
-                    className={`flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-sm transition hover:bg-cream ${
+                    className={`flex w-full items-center gap-2.5 px-4 py-2 text-left text-sm transition hover:bg-cream ${
                       loc === location
                         ? 'font-semibold text-orange-brand'
                         : 'text-charcoal-soft'
@@ -119,6 +145,100 @@ export function Header({ onOpenMenu }: HeaderProps) {
                     {loc}
                   </button>
                 ))}
+                {deliveryDestinations.length > 1 && (
+                  <div className="mt-1 border-t border-cream-border/70 pt-1">
+                    <p className="px-4 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-charcoal-muted">
+                      Saved destinations
+                    </p>
+                    {deliveryDestinations.map((dest) => (
+                      <button
+                        key={dest.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveDestination(dest.id);
+                          setLocOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-4 py-1.5 text-left text-xs transition hover:bg-cream ${
+                          dest.id === activeDestinationId
+                            ? 'font-semibold text-orange-brand'
+                            : 'text-charcoal-soft'
+                        }`}
+                      >
+                        <span className="truncate">{dest.label}</span>
+                        <span className="shrink-0 text-[11px] text-charcoal-muted">
+                          {dest.city}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="mt-1 border-t border-cream-border/70 px-3 pt-2 pb-1">
+                  {!addingDest ? (
+                    <button
+                      type="button"
+                      onClick={() => setAddingDest(true)}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-cream px-3 py-1.5 text-xs font-semibold text-charcoal-soft transition hover:bg-cream-deep"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add another destination
+                    </button>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <input
+                        type="text"
+                        value={newDestLabel}
+                        onChange={(e) => setNewDestLabel(e.target.value)}
+                        placeholder="Label (e.g. Friend, Parents)"
+                        className="w-full rounded-lg border border-cream-border px-2.5 py-1 text-xs focus:outline-none"
+                      />
+                      <select
+                        aria-label="Destination city"
+                        value={newDestCity}
+                        onChange={(e) => setNewDestCity(e.target.value)}
+                        className="w-full rounded-lg border border-cream-border bg-white px-2.5 py-1 text-xs focus:outline-none"
+                      >
+                        {availableLocations.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={newDestAddr}
+                        onChange={(e) => setNewDestAddr(e.target.value)}
+                        placeholder="Full delivery address"
+                        className="w-full rounded-lg border border-cream-border px-2.5 py-1 text-xs focus:outline-none"
+                      />
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            addDeliveryDestination({
+                              label: newDestLabel || `Friend (${newDestCity})`,
+                              city: newDestCity,
+                              address: newDestAddr,
+                            });
+                            setNewDestLabel('');
+                            setNewDestAddr('');
+                            setAddingDest(false);
+                            setLocOpen(false);
+                          }}
+                          className="flex-1 rounded-lg bg-orange-brand px-2.5 py-1 text-xs font-semibold text-white"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAddingDest(false)}
+                          className="rounded-lg border border-cream-border px-2.5 py-1 text-xs text-charcoal-soft"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

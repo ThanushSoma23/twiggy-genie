@@ -1,4 +1,4 @@
-import { RotateCcw, Search, Star } from 'lucide-react';
+import { MapPin, RotateCcw, Search, Star } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { RestaurantCard } from '../components/common/RestaurantCard';
 import { useAppState } from '../context/AppContext';
@@ -6,12 +6,25 @@ import { CUISINES } from '../data/mockData';
 import {
   APIRequestError,
   mapBackendRestaurant,
+  normalizeCityForBackend,
   twiggyApi,
 } from '../services/apiClient';
 import { Restaurant } from '../types';
 
+const NEARBY_RADIUS_KM = 10;
+const NEARBY_MAX_RESULTS = 25;
+
 export function RestaurantsPage() {
-  const { isBackendConnected, restaurants, availableCuisines } = useAppState();
+  const {
+    isBackendConnected,
+    location,
+    activeDestination,
+    userGpsCoords,
+    gpsStatus,
+    requestGpsLocation,
+    availableCuisines,
+    restaurants,
+  } = useAppState();
   const [query, setQuery] = useState('');
   const [cuisine, setCuisine] = useState('All');
   const [minRating, setMinRating] = useState(0);
@@ -39,34 +52,63 @@ export function RestaurantsPage() {
       setIsLoading(true);
       setErrorMsg(null);
       try {
-        const params = new URLSearchParams({ limit: '120' });
+        const selectedCity = normalizeCityForBackend(activeDestination?.city || location);
+        const params = new URLSearchParams({
+          radius_km: String(NEARBY_RADIUS_KM),
+          limit: String(NEARBY_MAX_RESULTS),
+        });
+        if (activeDestination?.lat != null && activeDestination?.lng != null) {
+          params.set('lat', String(activeDestination.lat));
+          params.set('lng', String(activeDestination.lng));
+        } else if (userGpsCoords && gpsStatus === 'granted' && activeDestination?.isPrimary) {
+          params.set('lat', String(userGpsCoords.lat));
+          params.set('lng', String(userGpsCoords.lng));
+        } else if (selectedCity) {
+          params.set('city', selectedCity);
+        }
         if (query.trim()) params.set('query', query.trim());
         if (cuisine !== 'All') params.set('cuisine', cuisine);
         if (minRating > 0) params.set('min_rating', String(minRating));
         if (priceBand > 0) params.set('price_band', String(priceBand));
         if (openNow) params.set('is_open', 'true');
         const res = await twiggyApi.listRestaurants(params);
-        if (!cancelled) setApiResults(res.items.map(mapBackendRestaurant));
+        if (!cancelled) {
+          setApiResults(res.items.map(mapBackendRestaurant));
+        }
       } catch (err) {
         if (!cancelled) {
           setErrorMsg(
             err instanceof APIRequestError
               ? err.message
-              : 'Could not load restaurants from backend.',
+              : 'Could not load nearby restaurants from backend.',
           );
+          setApiResults([]);
         }
       } finally {
         if (!cancelled) setIsLoading(false);
       }
-    }, 180);
+    }, 150);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [cuisine, isBackendConnected, minRating, openNow, priceBand, query]);
+  }, [
+    activeDestination,
+    cuisine,
+    gpsStatus,
+    isBackendConnected,
+    location,
+    minRating,
+    openNow,
+    priceBand,
+    query,
+    userGpsCoords,
+  ]);
 
   const results = useMemo(() => {
-    if (isBackendConnected) return apiResults ?? restaurants;
+    if (isBackendConnected) {
+      return apiResults ?? [];
+    }
     const q = query.trim().toLowerCase();
     return restaurants.filter((r) => {
       if (q) {
@@ -89,20 +131,40 @@ export function RestaurantsPage() {
     setOpenNow(false);
   };
 
+  const activeLabel = activeDestination?.city || location;
+
   return (
     <div className="space-y-7 pb-6">
-      <div>
-        <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-orange-brand">
-          Hand-picked kitchens
-        </p>
-        <h1 className="font-serif text-[34px] font-bold tracking-[-0.02em] text-charcoal sm:text-[42px]">
-          Restaurants <span className="italic text-forest">near you</span>
-        </h1>
-        <p className="mt-1.5 text-[15px] text-charcoal-soft">
-          {isBackendConnected
-            ? 'Browse curated kitchens across all live Twiggy Genie cities.'
-            : 'Thoughtfully curated dining destinations around Erattupetta and Kottayam.'}
-        </p>
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+        <div>
+          <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-orange-brand">
+            Within {NEARBY_RADIUS_KM} km of {activeLabel}
+          </p>
+          <h1 className="font-serif text-[34px] font-bold tracking-[-0.02em] text-charcoal sm:text-[42px]">
+            Restaurants <span className="italic text-forest">near you</span>
+          </h1>
+          <p className="mt-1.5 text-[15px] text-charcoal-soft">
+            {isBackendConnected
+              ? `Showing up to ${NEARBY_MAX_RESULTS} nearby kitchens within ${NEARBY_RADIUS_KM} km of ${activeLabel}, sorted closest first.`
+              : 'Thoughtfully curated dining destinations around Erattupetta and Kottayam.'}
+          </p>
+        </div>
+
+        {isBackendConnected && (
+          <button
+            type="button"
+            onClick={requestGpsLocation}
+            disabled={gpsStatus === 'denied' || gpsStatus === 'unavailable'}
+            className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-full border border-cream-border bg-white px-4 py-2 text-xs font-semibold text-charcoal-soft shadow-sm transition hover:border-orange-brand/40 hover:text-orange-brand disabled:opacity-50 sm:self-auto"
+          >
+            <MapPin className="h-3.5 w-3.5 text-orange-brand" />
+            {gpsStatus === 'granted'
+              ? 'GPS active'
+              : gpsStatus === 'denied'
+                ? 'GPS blocked · using selected city'
+                : 'Use GPS location'}
+          </button>
+        )}
       </div>
 
       {/* Filters */}

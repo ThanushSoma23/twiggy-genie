@@ -78,7 +78,7 @@ def _orchestrator(
     )
 
 
-def test_veg_mode_chicken_biryani_prompts_and_yes_switches_and_replays(
+def test_veg_mode_chicken_biryani_auto_switches_and_returns_dishes(
     sqlite_session: Session,
     dataset_dir: Path,
 ) -> None:
@@ -86,7 +86,7 @@ def test_veg_mode_chicken_biryani_prompts_and_yes_switches_and_replays(
     store = InMemoryConversationStore()
     orch = _orchestrator(sqlite_session, store=store)
 
-    turn1 = orch.handle_message(
+    res = orch.handle_message(
         ChatRequest(
             message="I want chicken biryani in Hyderabad",
             conversation_id="conv-veg-nonveg",
@@ -94,39 +94,24 @@ def test_veg_mode_chicken_biryani_prompts_and_yes_switches_and_replays(
         ),
         session_id="mode-sess-1",
     )
-    assert turn1.explore_mode == "veg"
-    assert turn1.pending_mode_switch is not None
-    assert turn1.pending_mode_switch["target_mode"] == "nonveg"
-    assert turn1.recommendations == []
-    assert "chicken biryani" in turn1.assistant_message.lower()
-    assert "non-vegetarian" in turn1.assistant_message.lower()
-    assert "switch to non-veg" in turn1.assistant_message.lower()
-
-    # Frontend still sends stale explore_mode="veg" on the YES turn before flipping UI toggle.
-    turn2 = orch.handle_message(
-        ChatRequest(
-            message="Yes",
-            conversation_id="conv-veg-nonveg",
-            explore_mode="veg",
-        ),
-        session_id="mode-sess-1",
-    )
-    assert turn2.explore_mode == "nonveg"
-    assert turn2.pending_mode_switch is None
-    assert turn2.recommendations
-    assert any(
-        "chicken" in d.name.lower() or "biryani" in d.name.lower()
-        for d in turn2.recommendations
-    )
+    assert res.explore_mode == "nonveg"
+    assert res.pending_mode_switch is None
+    assert res.recommendations
+    assert all("chicken biryani" in d.name.lower() for d in res.recommendations)
+    assert "non-veg" in res.assistant_message.lower()
 
 
-def test_veg_mode_conflict_decline_and_not_now_stay_veg(
+def test_saved_veg_profile_still_prompts_and_decline_stays_veg(
     sqlite_session: Session,
     dataset_dir: Path,
 ) -> None:
     _seed(sqlite_session, dataset_dir)
     store = InMemoryConversationStore()
-    orch = _orchestrator(sqlite_session, store=store)
+    orch = _orchestrator(
+        sqlite_session,
+        store=store,
+        profile_diet_type=DietType.VEG,
+    )
 
     turn1 = orch.handle_message(
         ChatRequest(
@@ -137,6 +122,8 @@ def test_veg_mode_conflict_decline_and_not_now_stay_veg(
         session_id="mode-sess-1",
     )
     assert turn1.pending_mode_switch is not None
+    assert turn1.pending_mode_switch["requires_profile_confirm"] is True
+    assert turn1.recommendations == []
 
     turn2 = orch.handle_message(
         ChatRequest(
@@ -172,7 +159,7 @@ def test_veg_mode_vegetarian_biryani_no_switch_prompt(
     assert all(d.veg_type.value == "veg" for d in res.recommendations)
 
 
-def test_nonveg_mode_paneer_dish_prompts_switch_to_veg(
+def test_nonveg_mode_paneer_dish_auto_switches_to_veg(
     sqlite_session: Session,
     dataset_dir: Path,
 ) -> None:
@@ -180,7 +167,7 @@ def test_nonveg_mode_paneer_dish_prompts_switch_to_veg(
     store = InMemoryConversationStore()
     orch = _orchestrator(sqlite_session, store=store)
 
-    turn1 = orch.handle_message(
+    res = orch.handle_message(
         ChatRequest(
             message="Show me paneer butter masala",
             conversation_id="conv-nv-veg",
@@ -188,22 +175,11 @@ def test_nonveg_mode_paneer_dish_prompts_switch_to_veg(
         ),
         session_id="mode-sess-1",
     )
-    assert turn1.explore_mode == "nonveg"
-    assert turn1.pending_mode_switch is not None
-    assert turn1.pending_mode_switch["target_mode"] == "veg"
-    assert turn1.recommendations == []
-
-    turn2 = orch.handle_message(
-        ChatRequest(
-            message="Yes, switch to Veg",
-            conversation_id="conv-nv-veg",
-            explore_mode="nonveg",
-        ),
-        session_id="mode-sess-1",
-    )
-    assert turn2.explore_mode == "veg"
-    assert turn2.pending_mode_switch is None
-    assert all(d.veg_type.value == "veg" for d in turn2.recommendations)
+    assert res.explore_mode == "veg"
+    assert res.pending_mode_switch is None
+    assert res.recommendations
+    assert all("paneer butter masala" in d.name.lower() for d in res.recommendations)
+    assert all(d.veg_type.value == "veg" for d in res.recommendations)
 
 
 def test_explicit_mode_switch_respects_saved_profile_diet(
@@ -262,7 +238,12 @@ def test_stale_pending_confirmation_cleared_by_unrelated_topic_and_meant_else(
 ) -> None:
     _seed(sqlite_session, dataset_dir)
     store = InMemoryConversationStore()
-    orch = _orchestrator(sqlite_session, store=store)
+    # Saved veg profile creates a pending confirmation when requesting chicken biryani.
+    orch = _orchestrator(
+        sqlite_session,
+        store=store,
+        profile_diet_type=DietType.VEG,
+    )
 
     turn1 = orch.handle_message(
         ChatRequest(
@@ -321,7 +302,7 @@ def test_allergies_and_unrelated_preferences_survive_mode_switch(
         profile_excluded_allergens=["peanut"],
     )
 
-    turn1 = orch.handle_message(
+    res = orch.handle_message(
         ChatRequest(
             message="I want chicken biryani under 500 in Hyderabad",
             conversation_id="conv-allergy-keep",
@@ -329,25 +310,16 @@ def test_allergies_and_unrelated_preferences_survive_mode_switch(
         ),
         session_id="mode-sess-1",
     )
-    assert turn1.pending_mode_switch is not None
-
-    turn2 = orch.handle_message(
-        ChatRequest(
-            message="Yes, switch to Non-Veg",
-            conversation_id="conv-allergy-keep",
-            explore_mode="veg",
-        ),
-        session_id="mode-sess-1",
-    )
-    assert turn2.explore_mode == "nonveg"
-    assert "peanut" in turn2.active_constraints["excluded_allergens"]
-    assert turn2.active_constraints["budget"] == 500
-    assert turn2.active_constraints["city"] == "Hyderabad"
+    assert res.explore_mode == "nonveg"
+    assert res.pending_mode_switch is None
+    assert "peanut" in res.active_constraints["excluded_allergens"]
+    assert res.active_constraints["budget"] == 500
+    assert res.active_constraints["city"] == "Hyderabad"
     assert all(
         "peanut" not in [a.lower() for a in d.allergens]
-        for d in turn2.recommendations
+        for d in res.recommendations
     )
-    assert all(int(d.price) <= 500 for d in turn2.recommendations)
+    assert all(int(d.price) <= 500 for d in res.recommendations)
 
 
 def test_mood_period_and_gym_guidance_safe_and_grounded(

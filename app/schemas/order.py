@@ -12,6 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.common import DietType, OrderStatus
 
 
+class OrderDestinationGroupRequest(BaseModel):
+    destination_id: str | None = Field(default=None, max_length=64)
+    label: str | None = Field(default=None, max_length=120)
+    delivery_address: str = Field(min_length=3, max_length=500)
+    delivery_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    delivery_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    dish_ids: list[str] = Field(min_length=1)
+
+
 class OrderPreviewRequest(BaseModel):
     delivery_address: str = Field(min_length=3, max_length=500)
     delivery_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
@@ -19,6 +28,12 @@ class OrderPreviewRequest(BaseModel):
     diet_type: DietType | None = None
     excluded_allergens: list[str] = Field(default_factory=list)
     budget_limit: Decimal | None = Field(default=None, gt=0)
+    destinations: list[OrderDestinationGroupRequest] | None = Field(
+        default=None,
+        description=(
+            "Optional per-destination delivery groups for combined multi-location checkout."
+        ),
+    )
 
 
 class OrderConfirmRequest(BaseModel):

@@ -6,7 +6,7 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.cart import CartSummaryResponse
 from app.schemas.common import DietType, VegType
@@ -30,6 +30,9 @@ class SearchRestaurantsInput(BaseModel):
     price_band: int | None = Field(default=None, ge=1, le=4)
     min_rating: float | None = Field(default=None, ge=0.0, le=5.0)
     query: str | None = None
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    radius_km: float | None = Field(default=None, gt=0, le=100)
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 
@@ -39,6 +42,9 @@ class SearchRestaurantsOutput(BaseModel):
     items: list[RestaurantRead]
     total: int
     untrusted_data_notice: str
+    radius_km: float | None = None
+    reference_lat: float | None = None
+    reference_lng: float | None = None
 
 
 class GetRestaurantDetailsInput(BaseModel):
@@ -50,12 +56,68 @@ class GetRestaurantDetailsOutput(BaseModel):
     restaurant: RestaurantDetailResponse
 
 
+_VALID_SORT_BY: frozenset[str] = frozenset(
+    {"rating", "price_asc", "price_desc", "prep_time", "name", "id", "distance"}
+)
+_SORT_BY_ALIASES: dict[str, str] = {
+    "price": "price_asc",
+    "price_low": "price_asc",
+    "low_to_high": "price_asc",
+    "lowest_price": "price_asc",
+    "cheapest": "price_asc",
+    "price_high": "price_desc",
+    "high_to_low": "price_desc",
+    "highest_price": "price_desc",
+    "expensive": "price_desc",
+    "prep": "prep_time",
+    "prep_minutes": "prep_time",
+    "fastest": "prep_time",
+    "quickest": "prep_time",
+    "popular": "rating",
+    "popularity": "rating",
+    "best": "rating",
+    "top": "rating",
+    "rating_desc": "rating",
+    "highest_rated": "rating",
+    "closest": "distance",
+    "nearest": "distance",
+    "nearby": "distance",
+    "distance_asc": "distance",
+}
+
+
+def normalize_sort_by(value: Any, *, default: str = "rating") -> str:
+    """Safely normalize LLM/caller sort_by inputs to a supported canonical value."""
+    if not isinstance(value, str):
+        return default
+    cleaned = value.strip().lower().replace("-", "_").replace(" ", "_")
+    if not cleaned:
+        return default
+    if cleaned in _VALID_SORT_BY:
+        return cleaned
+    return _SORT_BY_ALIASES.get(cleaned, default)
+
+
 class GetMenuInput(BaseModel):
     restaurant_id: str = Field(min_length=1, max_length=10)
     diet_type: DietType | None = None
     excluded_allergens: list[str] = Field(default_factory=list)
     only_available: bool = True
     sort_by: str = "id"
+
+    @field_validator("sort_by", mode="before")
+    @classmethod
+    def _coerce_sort_by(cls, value: Any) -> str:
+        return normalize_sort_by(value, default="id")
+
+    @field_validator("excluded_allergens", mode="before")
+    @classmethod
+    def _coerce_allergens(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [p.strip() for p in value.split(",") if p.strip()]
+        return list(value) if isinstance(value, (list, tuple, set)) else []
 
 
 class GetMenuOutput(BaseModel):
@@ -70,6 +132,9 @@ class GetMenuOutput(BaseModel):
 class SearchDishesInput(BaseModel):
     restaurant_id: str | None = None
     city: str | None = None
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    radius_km: float | None = Field(default=None, gt=0, le=100)
     only_open_restaurants: bool = True
     veg_type: VegType | None = None
     jain_friendly: bool | None = None
@@ -84,6 +149,20 @@ class SearchDishesInput(BaseModel):
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 
+    @field_validator("sort_by", mode="before")
+    @classmethod
+    def _coerce_sort_by(cls, value: Any) -> str:
+        return normalize_sort_by(value, default="rating")
+
+    @field_validator("excluded_allergens", mode="before")
+    @classmethod
+    def _coerce_allergens(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [p.strip() for p in value.split(",") if p.strip()]
+        return list(value) if isinstance(value, (list, tuple, set)) else []
+
 
 class SearchDishesOutput(BaseModel):
     ok: bool = True
@@ -91,6 +170,10 @@ class SearchDishesOutput(BaseModel):
     total: int
     rejected_count: int
     safety_disclaimer: str
+    radius_km: float | None = None
+    reference_lat: float | None = None
+    reference_lng: float | None = None
+    location_filter_mode: str = "none"
 
 
 class CheckDietaryConstraintsInput(BaseModel):

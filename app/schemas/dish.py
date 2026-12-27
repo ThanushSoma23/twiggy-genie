@@ -37,6 +37,7 @@ class DishCreate(DishBase):
 class DishRead(DishBase):
     model_config = ConfigDict(from_attributes=True)
 
+    distance_km: float | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

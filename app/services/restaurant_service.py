@@ -36,11 +36,43 @@ class UntrustedRestaurantView:
     price_band: int
 
 
+DEFAULT_NEARBY_RADIUS_KM = 10.0
+MAX_NEARBY_RESTAURANTS = 25
+
+
 class RestaurantService:
     """Domain service for discovering restaurants and enforcing open-status gates."""
 
     def __init__(self, session: Session) -> None:
         self.repo = RestaurantRepository(session)
+
+    def _validate_filters(
+        self,
+        *,
+        limit: int,
+        offset: int,
+        price_band: int | None,
+        min_rating: float | None,
+        lat: float | None = None,
+        lng: float | None = None,
+        radius_km: float | None = None,
+    ) -> None:
+        if limit < 1 or limit > 200:
+            raise ValidationError("limit must be between 1 and 200.")
+        if offset < 0:
+            raise ValidationError("offset cannot be negative.")
+        if price_band is not None and not (1 <= price_band <= 4):
+            raise ValidationError("price_band must be between 1 and 4.")
+        if min_rating is not None and not (0.0 <= min_rating <= 5.0):
+            raise ValidationError("min_rating must be between 0 and 5.")
+        if (lat is None) != (lng is None):
+            raise ValidationError("Provide both lat and lng, or neither.")
+        if lat is not None and not (-90.0 <= lat <= 90.0):
+            raise ValidationError("lat must be between -90 and 90.")
+        if lng is not None and not (-180.0 <= lng <= 180.0):
+            raise ValidationError("lng must be between -180 and 180.")
+        if radius_km is not None and (radius_km <= 0 or radius_km > 100):
+            raise ValidationError("radius_km must be greater than 0 and at most 100.")
 
     def list_restaurants(
         self,
@@ -55,15 +87,12 @@ class RestaurantService:
         offset: int = 0,
     ) -> tuple[Sequence[Restaurant], int]:
         """Discover restaurants with deterministic filtering directly from database state."""
-        if limit < 1 or limit > 200:
-            raise ValidationError("limit must be between 1 and 200.")
-        if offset < 0:
-            raise ValidationError("offset cannot be negative.")
-        if price_band is not None and not (1 <= price_band <= 4):
-            raise ValidationError("price_band must be between 1 and 4.")
-        if min_rating is not None and not (0.0 <= min_rating <= 5.0):
-            raise ValidationError("min_rating must be between 0 and 5.")
-
+        self._validate_filters(
+            limit=limit,
+            offset=offset,
+            price_band=price_band,
+            min_rating=min_rating,
+        )
         return self.repo.list_restaurants(
             city=city,
             cuisine=cuisine,
@@ -72,6 +101,48 @@ class RestaurantService:
             min_rating=min_rating,
             query=query,
             limit=limit,
+            offset=offset,
+        )
+
+    def list_restaurants_nearby(
+        self,
+        *,
+        city: str | None = None,
+        cuisine: str | None = None,
+        is_open: bool | None = None,
+        price_band: int | None = None,
+        min_rating: float | None = None,
+        query: str | None = None,
+        lat: float | None = None,
+        lng: float | None = None,
+        radius_km: float | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[tuple[Restaurant, float | None]], int, float | None, float | None]:
+        """Discover restaurants sorted by real geographic distance within radius_km (max 25)."""
+        self._validate_filters(
+            limit=limit,
+            offset=offset,
+            price_band=price_band,
+            min_rating=min_rating,
+            lat=lat,
+            lng=lng,
+            radius_km=radius_km,
+        )
+        effective_limit = limit
+        if lat is not None or lng is not None or radius_km is not None:
+            effective_limit = min(limit, MAX_NEARBY_RESTAURANTS)
+        return self.repo.list_restaurants_nearby(
+            city=city,
+            cuisine=cuisine,
+            is_open=is_open,
+            price_band=price_band,
+            min_rating=min_rating,
+            query=query,
+            lat=lat,
+            lng=lng,
+            radius_km=radius_km,
+            limit=effective_limit,
             offset=offset,
         )
 

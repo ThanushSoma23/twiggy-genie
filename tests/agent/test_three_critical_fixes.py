@@ -168,7 +168,7 @@ def test_bidirectional_mode_switching_matrix(
     store = InMemoryConversationStore()
     orch = _orchestrator(sqlite_session, store=store, profile_excluded_allergens=["peanut"])
 
-    # Veg mode: meat dishes ask to switch.
+    # Veg mode: meat dishes automatically switch temporary exploration mode to Non-Veg.
     for query in ("chicken biryani", "butter chicken", "mutton biryani"):
         res = orch.handle_message(
             ChatRequest(
@@ -178,12 +178,13 @@ def test_bidirectional_mode_switching_matrix(
             ),
             session_id="fix3-sess-1",
         )
-        assert res.pending_mode_switch is not None, f"Expected switch prompt for '{query}'"
-        assert res.pending_mode_switch["target_mode"] == "nonveg"
-        assert res.recommendations == []
+        assert res.explore_mode == "nonveg", f"Expected auto-switch to nonveg for '{query}'"
+        assert res.pending_mode_switch is None
+        assert res.recommendations
+        assert all(query in d.name.lower() for d in res.recommendations)
 
-    # Veg mode: veg dishes do NOT ask to switch.
-    for query in ("paneer butter masala", "vegetarian biryani"):
+    # Veg mode: veg dishes remain Veg without switching.
+    for query in ("paneer butter masala", "paneer tikka", "vegetarian biryani"):
         res = orch.handle_message(
             ChatRequest(
                 message=f"I want {query}",
@@ -192,10 +193,11 @@ def test_bidirectional_mode_switching_matrix(
             ),
             session_id="fix3-sess-1",
         )
-        assert res.pending_mode_switch is None, f"Unexpected switch prompt for '{query}'"
+        assert res.explore_mode == "veg"
+        assert res.pending_mode_switch is None
         assert all(d.veg_type.value == "veg" for d in res.recommendations)
 
-    # Non-Veg mode: veg dishes ask to switch symmetrically.
+    # Non-Veg mode: veg dishes automatically switch temporary exploration mode to Veg.
     for query in ("paneer", "dal makhani", "vegetable biryani"):
         res = orch.handle_message(
             ChatRequest(
@@ -205,51 +207,71 @@ def test_bidirectional_mode_switching_matrix(
             ),
             session_id="fix3-sess-1",
         )
-        assert res.pending_mode_switch is not None, f"Expected switch prompt for '{query}'"
-        assert res.pending_mode_switch["target_mode"] == "veg"
-        assert res.recommendations == []
+        assert res.explore_mode == "veg", f"Expected auto-switch to veg for '{query}'"
+        assert res.pending_mode_switch is None
+        assert all(d.veg_type.value == "veg" for d in res.recommendations)
 
-    # Confirm Non-Veg -> Veg on paneer replays paneer ONLY and keeps allergies + budget.
+    # Exact reported flow:
+    # Butter Chicken -> Under 250 -> Make it spicy -> Paneer Butter Masala
     t1 = orch.handle_message(
         ChatRequest(
-            message="I want paneer dishes under 400",
-            conversation_id="nv-paneer-yes",
+            message="butter chicken",
+            city="Bengaluru",
+            conversation_id="repro-bc-pbm",
             explore_mode="nonveg",
         ),
         session_id="fix3-sess-1",
     )
-    assert t1.pending_mode_switch is not None
-    assert "non-veg" in t1.assistant_message.lower()
+    assert t1.explore_mode == "nonveg"
+    assert t1.recommendations
+    assert all("butter chicken" in d.name.lower() for d in t1.recommendations)
+
     t2 = orch.handle_message(
-        ChatRequest(message="Yes", conversation_id="nv-paneer-yes", explore_mode="nonveg"),
-        session_id="fix3-sess-1",
-    )
-    assert t2.explore_mode == "veg"
-    assert t2.pending_mode_switch is None
-    assert t2.recommendations
-    assert all("paneer" in d.name.lower() for d in t2.recommendations)
-    assert all("peanut" not in [a.lower() for a in d.allergens] for d in t2.recommendations)
-    assert all(int(d.price) <= 400 for d in t2.recommendations)
-
-    # Decline Non-Veg -> Veg explains paneer is vegetarian and stays Non-Veg.
-    orch.handle_message(
         ChatRequest(
-            message="I want paneer",
-            conversation_id="nv-paneer-no",
+            message="under 250",
+            city="Bengaluru",
+            conversation_id="repro-bc-pbm",
             explore_mode="nonveg",
         ),
         session_id="fix3-sess-1",
     )
-    declined = orch.handle_message(
-        ChatRequest(message="No", conversation_id="nv-paneer-no", explore_mode="nonveg"),
+    assert all("butter chicken" in d.name.lower() for d in t2.recommendations)
+    assert all(int(d.price) <= 250 for d in t2.recommendations)
+
+    t3 = orch.handle_message(
+        ChatRequest(
+            message="make it spicy",
+            city="Bengaluru",
+            conversation_id="repro-bc-pbm",
+            explore_mode="nonveg",
+        ),
         session_id="fix3-sess-1",
     )
-    assert declined.explore_mode == "nonveg"
-    assert "vegetarian" in declined.assistant_message.lower()
-    assert declined.recommendations == []
+    assert all("butter chicken" in d.name.lower() for d in t3.recommendations)
+    assert all(int(d.price) <= 250 for d in t3.recommendations)
+    assert all(d.spice_level >= 3 for d in t3.recommendations)
 
-    # Non-Veg mode: meat dishes do NOT ask to switch.
-    for query in ("chicken biryani", "butter chicken"):
+    t4 = orch.handle_message(
+        ChatRequest(
+            message="paneer butter masala",
+            city="Bengaluru",
+            conversation_id="repro-bc-pbm",
+            explore_mode="nonveg",
+        ),
+        session_id="fix3-sess-1",
+    )
+    assert t4.explore_mode == "veg"
+    assert t4.pending_mode_switch is None
+    assert t4.active_constraints["budget"] == 250
+    assert t4.active_constraints["last_search_query"] == "paneer butter masala"
+    assert "peanut" in t4.active_constraints["excluded_allergens"]
+    assert all("paneer butter masala" in d.name.lower() for d in t4.recommendations)
+    assert all("butter chicken" not in d.name.lower() for d in t4.recommendations)
+    assert all(int(d.price) <= 250 for d in t4.recommendations)
+    assert all("peanut" not in [a.lower() for a in d.allergens] for d in t4.recommendations)
+
+    # Non-Veg mode: meat dishes remain Non-Veg without switching (fish curry has 0 DB matches).
+    for query in ("chicken biryani", "butter chicken", "fish curry"):
         res = orch.handle_message(
             ChatRequest(
                 message=f"I want {query}",
@@ -258,7 +280,10 @@ def test_bidirectional_mode_switching_matrix(
             ),
             session_id="fix3-sess-1",
         )
-        assert res.pending_mode_switch is None, f"Unexpected switch prompt for '{query}'"
+        assert res.explore_mode == "nonveg"
+        assert res.pending_mode_switch is None
+        if query == "fish curry":
+            assert res.recommendations == []
 
 
 def test_strict_dish_intent_and_followup_preservation(

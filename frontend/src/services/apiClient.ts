@@ -80,6 +80,7 @@ export interface BackendRestaurant {
   open_hours: string;
   is_open: boolean;
   price_band: number;
+  distance_km?: number | null;
   wrapped_description?: string;
   untrusted_data_notice?: string;
 }
@@ -89,6 +90,9 @@ export interface BackendRestaurantListResponse {
   total: number;
   limit: number;
   offset: number;
+  radius_km?: number | null;
+  reference_lat?: number | null;
+  reference_lng?: number | null;
 }
 
 export interface BackendDish {
@@ -103,6 +107,7 @@ export interface BackendDish {
   prep_minutes: number;
   rating: number;
   is_available: boolean;
+  distance_km?: number | null;
 }
 
 export interface BackendDishListResponse {
@@ -425,8 +430,14 @@ export function mapBackendRestaurant(raw: BackendRestaurant): Restaurant {
     openHours: raw.open_hours,
     isOpen: Boolean(raw.is_open),
     priceBand,
-    deliveryMinutes: `${20 + (stableHash(raw.id) % 20)}–${35 + (stableHash(raw.id) % 20)} min`,
-    distanceKm: Number((1.2 + ((stableHash(raw.id) % 45) / 10)).toFixed(1)),
+    deliveryMinutes:
+      raw.distance_km != null
+        ? `${Math.max(15, Math.round(12 + Number(raw.distance_km) * 3))}–${Math.max(25, Math.round(22 + Number(raw.distance_km) * 3.5))} min`
+        : `${20 + (stableHash(raw.id) % 20)}–${35 + (stableHash(raw.id) % 20)} min`,
+    distanceKm:
+      raw.distance_km != null
+        ? Number(Number(raw.distance_km).toFixed(1))
+        : Number((1.2 + ((stableHash(raw.id) % 45) / 10)).toFixed(1)),
     tags: [raw.cuisine, raw.city],
     wrappedDescription: raw.wrapped_description,
     untrustedDataNotice: raw.untrusted_data_notice,
@@ -786,6 +797,14 @@ export const twiggyApi = {
     diet_type?: DietType | null;
     excluded_allergens?: string[];
     budget_limit?: number | null;
+    destinations?: Array<{
+      destination_id?: string | null;
+      label?: string | null;
+      delivery_address: string;
+      delivery_lat?: number | null;
+      delivery_lng?: number | null;
+      dish_ids: string[];
+    }>;
   }) =>
     request<BackendOrderPreviewResponse>('/api/orders/preview', {
       method: 'POST',
@@ -828,6 +847,8 @@ export const twiggyApi = {
     conversation_id?: string | null;
     city?: string | null;
     delivery_address?: string | null;
+    delivery_lat?: number | null;
+    delivery_lng?: number | null;
     diet_type?: DietType | null;
     explore_mode?: 'veg' | 'nonveg' | null;
     excluded_allergens?: string[];

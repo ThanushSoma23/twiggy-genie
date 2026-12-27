@@ -177,20 +177,38 @@ class TwiggyMCPExecutor:
     # --- 1. search_restaurants ---
     def search_restaurants(self, params: SearchRestaurantsInput) -> dict[str, Any]:
         with self.context.managed_session() as session:
-            items, total = RestaurantService(session).list_restaurants(
+            items_with_dist, total, ref_lat, ref_lng = RestaurantService(
+                session
+            ).list_restaurants_nearby(
                 city=params.city,
                 cuisine=params.cuisine,
                 is_open=params.is_open,
                 price_band=params.price_band,
                 min_rating=params.min_rating,
                 query=params.query,
+                lat=params.lat,
+                lng=params.lng,
+                radius_km=params.radius_km,
                 limit=params.limit,
                 offset=params.offset,
             )
+            serialized: list[RestaurantRead] = []
+            for r, dist in items_with_dist:
+                dto = RestaurantRead.model_validate(r)
+                dto.distance_km = dist
+                serialized.append(dto)
+            effective_radius = (
+                params.radius_km
+                if ref_lat is not None and params.radius_km is not None
+                else (10.0 if ref_lat is not None else None)
+            )
             payload = SearchRestaurantsOutput(
-                items=[RestaurantRead.model_validate(r) for r in items],
+                items=serialized,
                 total=total,
                 untrusted_data_notice=UNTRUSTED_RESTAURANT_DATA_NOTICE,
+                radius_km=effective_radius,
+                reference_lat=ref_lat,
+                reference_lng=ref_lng,
             )
             return payload.model_dump(mode="json")
 
@@ -243,6 +261,9 @@ class TwiggyMCPExecutor:
             res = DishService(session).search_dishes(
                 restaurant_id=params.restaurant_id,
                 city=params.city,
+                lat=params.lat,
+                lng=params.lng,
+                radius_km=params.radius_km,
                 only_open_restaurants=params.only_open_restaurants,
                 veg_type=params.veg_type,
                 jain_friendly=params.jain_friendly,
@@ -257,11 +278,20 @@ class TwiggyMCPExecutor:
                 limit=params.limit,
                 offset=params.offset,
             )
+            serialized: list[DishRead] = []
+            for d in res.items:
+                dto = DishRead.model_validate(d)
+                dto.distance_km = res.distances.get(d.id)
+                serialized.append(dto)
             return SearchDishesOutput(
-                items=[DishRead.model_validate(d) for d in res.items],
+                items=serialized,
                 total=res.total,
                 rejected_count=res.rejected_count,
                 safety_disclaimer=res.safety_disclaimer,
+                radius_km=res.radius_km,
+                reference_lat=res.reference_lat,
+                reference_lng=res.reference_lng,
+                location_filter_mode=res.location_filter_mode,
             ).model_dump(mode="json")
 
     # --- 5. check_dietary_constraints ---
