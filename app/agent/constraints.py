@@ -144,6 +144,12 @@ _MOOD_PATTERNS: tuple[tuple[str, str], ...] = (
         r"protein[\s-]?rich|protein|gains|bulking|cutting)\b",
     ),
     (
+        "romantic",
+        r"\b(?:romantic|romance|date[\s-]?night|date\s+dinner|date\s+with|"
+        r"candle[\s-]?light|candlelight|anniversary\s+dinner|dinner\s+date|"
+        r"couple\s+dinner|valentines?)\b",
+    ),
+    (
         "happy",
         r"\b(?:happy|celebrat\w*|promotion|birthday|anniversary|party|"
         r"good news|great day|special occasion|treat myself)\b",
@@ -169,6 +175,12 @@ _MOOD_PATTERNS: tuple[tuple[str, str], ...] = (
     ("comforting", r"\b(?:comfort|comforting|cozy|warm|heavy|filling|hearty)\b"),
     ("spicy", r"\b(?:spicy|fiery|hot|tangy|chatpata|masaledar)\b"),
     ("snack", r"\b(?:snack|snacks|chaat|street food|munchies|bite)\b"),
+)
+
+_SPICE_MODIFIER_RE = re.compile(
+    r"\b(?:make\s+it|more|extra|very|super|less|not\s+too|not\s+very|"
+    r"slightly|a\s+bit|little)\s+spicy\b|\bspicier\b|\bmilder\b",
+    re.IGNORECASE,
 )
 
 _EXPLICIT_SWITCH_TO_NONVEG_RE = re.compile(
@@ -326,6 +338,7 @@ class ExtractedConstraints:
     requested_dish_diet: str | None = None
     meant_something_else: bool = False
     requested_category: str | None = None
+    is_spice_modifier: bool = False
 
 
 def extract_constraints_from_text(message: str) -> ExtractedConstraints:
@@ -373,6 +386,10 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         if re.search(mood_pat, lowered):
             mood = mood_name
             break
+    is_spice_modifier = bool(_SPICE_MODIFIER_RE.search(lowered))
+    # Do not treat pure spice modifiers ("make it spicy", "less spicy") as a new mood switch.
+    if is_spice_modifier and mood == "spicy":
+        mood = None
 
     # Explicit diet relaxation ONLY when the USER asks for a meat/non-veg dish or expresses
     # wanting to move away from veg/jain — never inferred from "biryani" alone or LLM drift.
@@ -475,11 +492,19 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
     requested_category: str | None = None
     if re.search(r"\bbreakfast\b", lowered):
         requested_category = "breakfast"
-    elif re.search(r"\bchocolate\s+desserts?\b", lowered):
+    elif re.search(r"\bchocolate\s+(?:desserts?|sweets?)\b", lowered):
         requested_category = "desserts"
         search_query = "chocolate"
     elif re.search(r"\bdesserts?\b", lowered):
-        requested_category = "desserts"
+        match = re.search(r"\bdesserts?\b", lowered)
+        prefix = lowered[max(0, match.start() - 12) : match.start()] if match else ""
+        if not re.search(r"\b(?:no|without|not|avoid|skip)\s+$", prefix):
+            requested_category = "desserts"
+    elif re.search(r"\b(?:sweets?|mithai)\b", lowered):
+        match = re.search(r"\b(?:sweets?|mithai)\b", lowered)
+        prefix = lowered[max(0, match.start() - 12) : match.start()] if match else ""
+        if not re.search(r"\b(?:no|without|not|avoid|skip)\s+$", prefix):
+            requested_category = "sweets"
 
     keywords = (
         "hyderabadi chicken biryani",
@@ -604,4 +629,5 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         requested_dish_diet=requested_dish_diet,
         meant_something_else=meant_something_else,
         requested_category=requested_category,
+        is_spice_modifier=is_spice_modifier,
     )

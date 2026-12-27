@@ -141,6 +141,54 @@ class TwiggyMCPExecutor:
     def __init__(self, context: ToolExecutionContext) -> None:
         self.context = context
 
+    def validate_tool_arguments(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> tuple[bool, str | None]:
+        """Validate tool arguments against the registered Pydantic schema without executing."""
+        spec = _TOOL_SPECS.get(name)
+        if spec is None:
+            return False, f"Tool '{name}' is not registered."
+        try:
+            spec.input_model.model_validate(arguments or {})
+        except PydanticValidationError as exc:
+            details = "; ".join(
+                f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in exc.errors()
+            )
+            return False, details
+        return True, None
+
+    def get_catalog_overview(self) -> dict[str, list[str]]:
+        """Return compact authoritative cities, cuisines, and base dish names from the database."""
+        from sqlalchemy import select
+
+        from app.models.dish import Dish
+        from app.models.restaurant import Restaurant
+
+        with self.context.managed_session() as session:
+            cities = sorted(
+                {
+                    str(c).strip()
+                    for c in session.execute(select(Restaurant.city).distinct()).scalars()
+                    if c and str(c).strip()
+                }
+            )
+            cuisines = sorted(
+                {
+                    str(c).strip()
+                    for c in session.execute(select(Restaurant.cuisine).distinct()).scalars()
+                    if c and str(c).strip()
+                }
+            )
+            raw_names = session.execute(select(Dish.name).distinct()).scalars().all()
+            base_names = sorted(
+                {
+                    str(n).split(" (")[0].strip()
+                    for n in raw_names
+                    if n and str(n).strip()
+                }
+            )
+        return {"cities": cities, "cuisines": cuisines, "dishes": base_names}
+
     def execute_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Validate arguments and dispatch to the matching tool handler safely."""
         spec = _TOOL_SPECS.get(name)
@@ -582,7 +630,7 @@ _TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     "add_to_cart": ToolSpec(
         name="add_to_cart",
-        description="Add a dish to the session cart enforcing open, single-restaurant, and safety.",
+        description="Add a dish to the session cart enforcing open status and safety checks.",
         input_model=AddToCartInput,
         handler=_h(TwiggyMCPExecutor.add_to_cart),
     ),
@@ -632,3 +680,34 @@ _TOOL_SPECS: dict[str, ToolSpec] = {
         handler=_h(TwiggyMCPExecutor.get_order_status),
     ),
 }
+
+
+def _strip_schema_noise(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {
+            k: _strip_schema_noise(v)
+            for k, v in node.items()
+            if k not in ("title", "$defs")
+        }
+    if isinstance(node, list):
+        return [_strip_schema_noise(item) for item in node]
+    return node
+
+
+def export_tool_schemas(*, tool_names: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """Export compact live JSON input schemas directly from the registered MCP ToolSpecs."""
+    names = tool_names if tool_names is not None else TOOL_NAMES
+    exported: list[dict[str, Any]] = []
+    for name in names:
+        spec = _TOOL_SPECS.get(name)
+        if spec is None:
+            continue
+        raw_schema = spec.input_model.model_json_schema()
+        exported.append(
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": _strip_schema_noise(raw_schema),
+            }
+        )
+    return exported

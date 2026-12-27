@@ -18,6 +18,7 @@ Key invariants:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import uuid
@@ -44,7 +45,7 @@ from app.agent.state import (
     merge_constraints,
 )
 from app.core.security import DIETARY_SAFETY_DISCLAIMER
-from app.mcp.executor import TOOL_NAMES, TwiggyMCPExecutor
+from app.mcp.executor import TOOL_NAMES, TwiggyMCPExecutor, export_tool_schemas
 from app.mcp.schemas import normalize_sort_by
 from app.schemas.cart import CartSummaryResponse
 from app.schemas.chat import ChatRequest, ChatResponse
@@ -157,6 +158,92 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "kheer",
         "halwa",
         "cake",
+    ),
+    "sweets": (
+        "gulab jamun",
+        "rasmalai",
+        "custard",
+        "chikki",
+        "brownie",
+        "kheer",
+        "halwa",
+        "cake",
+    ),
+}
+
+_OCCASION_MOODS: frozenset[str] = frozenset(
+    {"romantic", "happy", "tired", "sad", "comforting", "period", "gym", "adventurous"}
+)
+
+_MOOD_DISH_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "romantic": (
+        "butter chicken",
+        "rogan josh",
+        "paneer butter masala",
+        "dal makhani",
+        "prawn curry",
+        "crab masala",
+        "hyderabadi chicken biryani",
+        "mutton biryani",
+        "paneer tikka",
+        "chocolate brownie",
+        "rasmalai",
+        "gulab jamun",
+    ),
+    "happy": (
+        "biryani",
+        "butter chicken",
+        "paneer butter masala",
+        "chole bhature",
+        "prawn curry",
+        "chocolate brownie",
+        "gulab jamun",
+        "rasmalai",
+    ),
+    "tired": (
+        "millet khichdi",
+        "dal makhani",
+        "idli sambar",
+        "rava upma",
+        "jeera rice",
+        "lemon rice",
+        "veg thali",
+        "masala dosa",
+        "butter chicken",
+    ),
+    "sad": (
+        "millet khichdi",
+        "dal makhani",
+        "butter chicken",
+        "gulab jamun",
+        "chocolate brownie",
+        "rasmalai",
+        "veg thali",
+    ),
+    "comforting": (
+        "millet khichdi",
+        "dal makhani",
+        "butter chicken",
+        "paneer butter masala",
+        "veg thali",
+        "idli sambar",
+    ),
+    "period": (
+        "millet khichdi",
+        "dal makhani",
+        "chocolate brownie",
+        "gulab jamun",
+        "rasmalai",
+        "idli sambar",
+        "rava upma",
+    ),
+    "gym": (
+        "grilled chicken bowl",
+        "paneer tikka salad",
+        "quinoa salad",
+        "sprouts chaat",
+        "egg biryani",
+        "egg fried rice",
     ),
 }
 
@@ -366,6 +453,40 @@ class TwiggyAgentOrchestrator:
             list(profile_excluded_allergens or [])
         )
         self._restaurant_name_cache: dict[str, str] = {}
+        self._catalog_overview_cache: dict[str, list[str]] | None = None
+
+    def _get_catalog_overview(self) -> dict[str, list[str]]:
+        if self._catalog_overview_cache is None:
+            try:
+                self._catalog_overview_cache = self.executor.get_catalog_overview()
+            except Exception:
+                self._catalog_overview_cache = {"cities": [], "cuisines": [], "dishes": []}
+        return self._catalog_overview_cache
+
+    def _call_plan_turn(
+        self,
+        *,
+        user_message: str,
+        constraints_snapshot: dict[str, Any],
+        history: list[dict[str, str]],
+        tool_schemas: list[dict[str, Any]],
+        catalog_overview: dict[str, list[str]],
+    ) -> AgentPlan:
+        assert self.provider is not None
+        sig = inspect.signature(self.provider.plan_turn)
+        params = sig.parameters
+        kwargs: dict[str, Any] = {
+            "user_message": user_message,
+            "constraints_snapshot": constraints_snapshot,
+            "history": history,
+            "max_tool_calls": self.max_tool_calls,
+        }
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or "tool_schemas" in params:
+            kwargs["tool_schemas"] = tool_schemas
+        if has_var_kw or "catalog_overview" in params:
+            kwargs["catalog_overview"] = catalog_overview
+        return self.provider.plan_turn(**kwargs)
 
     def _infer_dish_diet_from_db(self, query: str | None) -> str | None:
         """Classify a dish query using actual DB veg_type metadata (returns None if ambiguous)."""
@@ -819,12 +940,20 @@ class TwiggyAgentOrchestrator:
                 or prev_lat != state.constraints.delivery_lat
                 or prev_lng != state.constraints.delivery_lng
             )
-            if extracted.mood:
+            if extracted.mood and (
+                extracted.mood in _OCCASION_MOODS or not state.constraints.food_mood
+            ):
                 state.constraints.food_mood = extracted.mood
             prev_query = state.constraints.last_search_query
             prev_category = state.constraints.last_requested_category
             prior_recommendations = list(state.constraints.last_recommendations)
             dish_intent_changed = False
+            is_new_occasion_mood = (
+                extracted.mood in _OCCASION_MOODS
+                and not extracted.search_query
+                and not extracted.requested_category
+                and not extracted.is_spice_modifier
+            )
             if location_changed and prev_city is not None:
                 state.constraints.last_recommendations = []
             if extracted.search_query:
@@ -834,6 +963,8 @@ class TwiggyAgentOrchestrator:
                     dish_intent_changed = True
                 state.constraints.last_search_query = extracted.search_query
                 state.constraints.last_requested_category = extracted.requested_category
+                if extracted.mood is None:
+                    state.constraints.food_mood = None
                 if extracted.cuisine is None and dish_intent_changed:
                     state.constraints.cuisine = None
                 if dish_intent_changed or auto_switched_to is not None:
@@ -846,7 +977,21 @@ class TwiggyAgentOrchestrator:
                     state.constraints.last_recommendations = []
                 state.constraints.last_requested_category = extracted.requested_category
                 state.constraints.last_search_query = None
+                if extracted.mood is None:
+                    state.constraints.food_mood = None
+            elif is_new_occasion_mood:
+                # A new mood/occasion request (e.g. "romantic", "tired", "happy") replaces
+                # any stale dish/category/cuisine intent so previous cards never repeat.
+                dish_intent_changed = True
+                state.constraints.last_search_query = None
+                state.constraints.last_requested_category = None
+                state.constraints.cuisine = None
+                state.constraints.last_recommendations = []
+                state.constraints.current_topic = extracted.mood
             elif extracted.cuisine and not extracted.search_query:
+                if prev_query is not None or prev_category is not None:
+                    dish_intent_changed = True
+                    state.constraints.last_recommendations = []
                 state.constraints.last_search_query = None
                 state.constraints.last_requested_category = None
 
@@ -907,6 +1052,7 @@ class TwiggyAgentOrchestrator:
                 auto_switched_to=auto_switched_to,
                 dish_intent_changed=dish_intent_changed,
                 prior_recommendations=prior_recommendations,
+                prior_search_query=prev_query,
             )
         finally:
             ctx.default_diet_type = orig_ctx_diet
@@ -1293,6 +1439,7 @@ class TwiggyAgentOrchestrator:
         auto_switched_to: str | None = None,
         dish_intent_changed: bool = False,
         prior_recommendations: Sequence[ShortlistItem] = (),
+        prior_search_query: str | None = None,
     ) -> ChatResponse:
         constraints: ConversationConstraints = state.constraints
         mode = "deterministic_fallback"
@@ -1315,14 +1462,18 @@ class TwiggyAgentOrchestrator:
             else [{"role": m.role, "content": m.content} for m in state.history[:-1]]
         )
 
+        tool_schemas = export_tool_schemas()
+        tool_schema_by_name = {entry["name"]: entry for entry in tool_schemas}
+        catalog_overview = self._get_catalog_overview()
         plan: AgentPlan | None = None
         if self.provider is not None and self.provider.is_available():
             try:
-                plan = self.provider.plan_turn(
+                plan = self._call_plan_turn(
                     user_message=payload.message,
                     constraints_snapshot=constraints.to_llm_context_dict(),
                     history=llm_history,
-                    max_tool_calls=self.max_tool_calls,
+                    tool_schemas=tool_schemas,
+                    catalog_overview=catalog_overview,
                 )
                 mode = "agent"
                 agent_ready = True
@@ -1358,6 +1509,57 @@ class TwiggyAgentOrchestrator:
 
         if plan is not None:
             llm_c = plan.extracted_constraints
+            ai_turn_type = plan.turn_type
+            prior_query_for_guard = prior_search_query or constraints.last_search_query
+            is_rejection_turn = bool(
+                extracted.rejects_previous
+                or llm_c.reject_previous
+                or ai_turn_type == "rejection"
+            )
+            is_pure_refinement = (
+                bool(
+                    extracted.wants_cheaper
+                    or llm_c.price_adjustment == "cheaper"
+                    or extracted.is_spice_modifier
+                    or ai_turn_type == "refinement"
+                )
+                and not is_rejection_turn
+                and not extracted.search_query
+                and not extracted.requested_category
+                and extracted.mood not in _OCCASION_MOODS
+            )
+            ai_cleared_intent = (not is_pure_refinement) and bool(
+                plan.clear_previous_intent
+                or (
+                    ai_turn_type in ("topic_change", "new_request")
+                    and llm_c.topic_switch
+                )
+            )
+            if (
+                is_rejection_turn
+                and not extracted.search_query
+                and not extracted.requested_category
+            ):
+                effective_query = None
+                effective_category = None
+                constraints.last_search_query = None
+                constraints.last_requested_category = None
+            if is_pure_refinement and prior_query_for_guard and not effective_query:
+                effective_query = prior_query_for_guard
+                constraints.last_search_query = prior_query_for_guard
+            if ai_cleared_intent:
+                dish_intent_changed = True
+                # Clear PREVIOUS intent while preserving the CURRENT turn's own intent!
+                constraints.last_search_query = extracted.search_query
+                constraints.last_requested_category = extracted.requested_category
+                constraints.cuisine = extracted.cuisine
+                constraints.food_mood = extracted.mood
+                constraints.last_recommendations = []
+                if not extracted.search_query:
+                    effective_query = None
+                if not extracted.requested_category:
+                    effective_category = None
+
             # Merge ONLY safe LLM-extracted fields (never relax diet via LLM alone,
             # never accept delivery_address from LLM output, and only trust allergen
             # exclusions that come from the user's message/profile/payload so the LLM
@@ -1374,17 +1576,30 @@ class TwiggyAgentOrchestrator:
                 selected_restaurant_id=llm_c.selected_restaurant_id,
                 selected_dish_id=llm_c.selected_dish_id,
             )
-            if llm_c.mood and not constraints.food_mood:
+            # Keep frontend Veg toggle synchronized when AI detects a stricter veg refinement
+            # (e.g. "Something similar, but vegetarian"). Never silently relaxes veg -> nonveg.
+            if (
+                llm_c.diet_type in ("veg", "jain")
+                and constraints.explore_mode == "nonveg"
+                and not extracted.explicit_diet_relax
+            ):
+                constraints.explore_mode = "veg"
+                constraints.diet_type = (
+                    "jain" if constraints.profile_diet_type == "jain" else llm_c.diet_type
+                )
+            if llm_c.mood and (ai_cleared_intent or not constraints.food_mood):
                 constraints.food_mood = llm_c.mood
             if llm_c.avoid_keywords:
                 constraints.rejected_keywords = sorted(
                     {*constraints.rejected_keywords, *[k.lower() for k in llm_c.avoid_keywords]}
                 )
-            if llm_c.reject_previous and constraints.last_recommendations:
-                rej = set(constraints.rejected_dish_ids)
-                for item in constraints.last_recommendations:
-                    rej.add(item.dish_id)
-                constraints.rejected_dish_ids = list(rej)[-60:]
+            if llm_c.reject_previous or ai_turn_type == "rejection":
+                rej_source = prior_recommendations or constraints.last_recommendations
+                if rej_source:
+                    rej = set(constraints.rejected_dish_ids)
+                    for item in rej_source:
+                        rej.add(item.dish_id)
+                    constraints.rejected_dish_ids = list(rej)[-60:]
             if llm_c.price_adjustment == "cheaper" and not extracted.wants_cheaper:
                 cheaper = self._compute_cheaper_budget(
                     constraints, wants_cheaper=True, explicit_budget=None
@@ -1395,14 +1610,18 @@ class TwiggyAgentOrchestrator:
             ctx.default_diet_type = constraints.diet_type
             ctx.default_excluded_allergens = list(constraints.excluded_allergens)
 
-            clarifying_questions = list(plan.clarifying_questions)
+            clarifying_questions = list(plan.clarifying_questions[:1])
             assistant_message = plan.assistant_message.strip()
 
             # Short-circuit: inspect / compare dishes from the existing verified shortlist.
             # Pass ONLY the backend-resolved referenced_dishes (no prior prose history!) so
             # the LLM can never reinterpret ordinal references or mention a different dish.
             if referenced_shortlist and not extracted.explicit_confirm:
-                is_compare = extracted.wants_compare or len(referenced_shortlist) > 1
+                is_compare = (
+                    extracted.wants_compare
+                    or ai_turn_type == "comparison"
+                    or len(referenced_shortlist) > 1
+                )
                 recommendations = self._load_dishes_by_ids(
                     [item.dish_id for item in referenced_shortlist],
                     tool_trace,
@@ -1432,17 +1651,43 @@ class TwiggyAgentOrchestrator:
                         restaurant_names=ref_names,
                     ),
                 )
-            # Short-circuit: polite non-food chitchat.
-            elif intent == "chitchat" and not extracted.search_query and not extracted.cuisine:
+            # Short-circuit: polite non-food chitchat or acknowledgement.
+            elif (
+                (intent == "chitchat" or ai_turn_type in ("chitchat", "acknowledgement"))
+                and not plan.tool_calls
+                and not extracted.search_query
+                and not extracted.cuisine
+            ):
                 if not assistant_message:
                     assistant_message = (
                         "I'm best at helping you discover great food! "
                         "Whenever hunger strikes, tell me what you're craving, your budget, "
                         "or any dietary preferences and I'll find something tasty."
                     )
+            # Short-circuit: genuinely ambiguous request needing one smart clarifying question
+            # (e.g., "I am ordering for my girlfriend" with no stated preferences).
+            elif (
+                (plan.needs_clarification or ai_turn_type == "clarification")
+                and not plan.tool_calls
+                and not extracted.search_query
+                and not extracted.requested_category
+            ):
+                if not assistant_message:
+                    assistant_message = (
+                        "I'd love to help narrow that down — are there any dietary preferences, "
+                        "flavors, or a budget I should keep in mind?"
+                    )
+                if not clarifying_questions:
+                    clarifying_questions = [
+                        "Any dietary preference or budget in mind?"
+                    ]
             else:
-                # Execute planned tool calls with strict allowlist & safety guards.
+                # Execute planned tool calls with strict allowlist, bounded repair retry,
+                # safety enforcement, and multi-tool result pooling.
                 search_dishes_succeeded = False
+                pooled_by_id: dict[str, DishRead] = {}
+                output_limit = 5
+                prior_rec_ids = {item.dish_id for item in prior_recommendations}
                 for call in plan.tool_calls[: self.max_tool_calls]:
                     if call.name not in _APPROVED_TOOLS:
                         safety_notes.append(f"Blocked unapproved tool call '{call.name}'.")
@@ -1478,11 +1723,8 @@ class TwiggyAgentOrchestrator:
                     # Honor caller/LLM explicit limit <= 5 while fetching a larger pool
                     # for diversity & rejection filtering.
                     requested_limit = safe_args.get("limit")
-                    output_limit = (
-                        requested_limit
-                        if isinstance(requested_limit, int) and 1 <= requested_limit <= 5
-                        else 5
-                    )
+                    if isinstance(requested_limit, int) and 1 <= requested_limit <= 5:
+                        output_limit = requested_limit
                     if call.name == "search_dishes":
                         safe_args["limit"] = MAX_NEARBY_RESTAURANTS
                         if extracted.wants_cheaper or llm_c.price_adjustment == "cheaper":
@@ -1497,6 +1739,29 @@ class TwiggyAgentOrchestrator:
                             and "top rated" not in payload.message.lower()
                         ):
                             safe_args["sort_by"] = "distance"
+
+                    # Validate before execution; attempt ONE bounded AI repair on schema error.
+                    is_valid, validation_err = self.executor.validate_tool_arguments(
+                        call.name, safe_args
+                    )
+                    if not is_valid and validation_err and self.provider is not None:
+                        repaired = self.provider.repair_tool_call(
+                            tool_name=call.name,
+                            invalid_arguments=safe_args,
+                            validation_error=validation_err,
+                            tool_schema=tool_schema_by_name.get(call.name),
+                        )
+                        if repaired is not None and repaired.name == call.name:
+                            safe_args = self._enforce_tool_arguments(
+                                repaired.name,
+                                dict(repaired.arguments),
+                                constraints,
+                                search_query=effective_query,
+                                user_explicit_confirm=extracted.explicit_confirm,
+                                user_explicit_hv_confirm=extracted.explicit_high_value_confirm,
+                            )
+                            if call.name == "search_dishes":
+                                safe_args["limit"] = MAX_NEARBY_RESTAURANTS
 
                     result = self.executor.execute_tool(call.name, safe_args)
                     tool_trace.append(call.name)
@@ -1526,12 +1791,8 @@ class TwiggyAgentOrchestrator:
                                     category=effective_category,
                                 )
                             ]
-                        recommendations = _select_diverse_dishes(
-                            pool,
-                            rejected_ids=set(constraints.rejected_dish_ids),
-                            rejected_keywords=constraints.rejected_keywords,
-                            limit=output_limit,
-                        )
+                        for dish in pool:
+                            pooled_by_id.setdefault(dish.id, dish)
                     elif call.name == "preview_order":
                         preview = OrderPreviewResponse.model_validate(result["preview"])
                         order_preview = preview
@@ -1552,9 +1813,71 @@ class TwiggyAgentOrchestrator:
                         constraints.awaiting_high_value_confirmation = False
                         order_confirmed_ok = order_data.get("status") == "confirmed"
 
-                # Strict category search (e.g., breakfast/desserts) or cuisine enrichment ONLY
-                # when no specific dish query is active (never overwrite strict dish matches!).
+                if pooled_by_id:
+                    pooled_list = list(pooled_by_id.values())
+                    blocked_ids = set(constraints.rejected_dish_ids)
+                    if ai_cleared_intent or dish_intent_changed:
+                        blocked_ids |= prior_rec_ids
+                    if extracted.wants_cheaper or llm_c.price_adjustment == "cheaper":
+                        pooled_list.sort(key=lambda d: (d.price, -d.rating, d.id))
+                    elif (
+                        constraints.delivery_lat is not None
+                        and constraints.delivery_lng is not None
+                        and "highest rated" not in payload.message.lower()
+                        and "top rated" not in payload.message.lower()
+                    ):
+                        pooled_list.sort(
+                            key=lambda d: (
+                                d.distance_km if d.distance_km is not None else float("inf"),
+                                -d.rating,
+                                d.price,
+                                d.id,
+                            )
+                        )
+                    recommendations = _select_diverse_dishes(
+                        pooled_list,
+                        rejected_ids=blocked_ids,
+                        rejected_keywords=constraints.rejected_keywords,
+                        limit=output_limit,
+                    )
+
+                # Strict category safety (e.g., sweets/desserts/breakfast) always overrides wrong
+                # staple tool calls. For mood/occasion turns, TRUST OpenAI's fresh real DB tool
+                # results when they exist and do not repeat prior intent cards; only fall back
+                # to _search_by_mood if OpenAI omitted tool calls or yielded only stale cards.
                 effective_cuisine = extracted.cuisine or llm_c.cuisine
+                active_mood = (
+                    constraints.food_mood
+                    if (
+                        not effective_query
+                        and not effective_category
+                        and constraints.food_mood in _MOOD_DISH_KEYWORDS
+                    )
+                    else None
+                )
+                prior_query_lower = (
+                    prior_query_for_guard.strip().lower()
+                    if prior_query_for_guard
+                    else ""
+                )
+                if (
+                    active_mood
+                    and dish_intent_changed
+                    and prior_query_lower
+                    and recommendations
+                    and all(prior_query_lower in d.name.lower() for d in recommendations)
+                ):
+                    # Discard stale carry-over recommendations that only repeat the old dish intent.
+                    recommendations = []
+                has_location = bool(constraints.city) or (
+                    constraints.delivery_lat is not None and constraints.delivery_lng is not None
+                )
+                category_or_mood_sort = (
+                    "price_asc"
+                    if extracted.wants_cheaper
+                    else ("distance" if has_location else "rating")
+                )
+                category_or_mood_searched = False
                 if (
                     effective_category
                     and not order_preview
@@ -1564,14 +1887,32 @@ class TwiggyAgentOrchestrator:
                         constraints,
                         category=effective_category,
                         search_query=effective_query,
-                        sort_by="price_asc" if extracted.wants_cheaper else "rating",
+                        sort_by=category_or_mood_sort,
                         tool_trace=tool_trace,
                     )
                     recommendations = cat_recs
+                    category_or_mood_searched = True
+                elif (
+                    active_mood
+                    and not recommendations
+                    and not order_preview
+                    and not order_confirmed_ok
+                ):
+                    mood_recs = self._search_by_mood(
+                        constraints,
+                        mood=active_mood,
+                        sort_by=category_or_mood_sort,
+                        tool_trace=tool_trace,
+                        exclude_ids=prior_rec_ids if (dish_intent_changed or ai_cleared_intent)
+                        else set(),
+                    )
+                    recommendations = mood_recs
+                    category_or_mood_searched = True
                 elif (
                     effective_cuisine
                     and not effective_query
                     and not effective_category
+                    and not recommendations
                     and not order_preview
                     and not order_confirmed_ok
                 ):
@@ -1599,6 +1940,7 @@ class TwiggyAgentOrchestrator:
                     and not did_non_search_action
                     and not extracted.is_ambiguous
                     and not search_dishes_succeeded
+                    and not category_or_mood_searched
                     and not (constraints.awaiting_confirmation and extracted.explicit_confirm)
                 ):
                     (
@@ -1638,7 +1980,7 @@ class TwiggyAgentOrchestrator:
                         history=[],
                         order_confirmed=False,
                         fallback_text=self._build_no_match_message(
-                            constraints, effective_query or effective_category
+                            constraints, effective_query or effective_category or active_mood
                         ),
                         prior_recommendations=prior_recommendations,
                     )
@@ -1653,6 +1995,22 @@ class TwiggyAgentOrchestrator:
                     if auto_switched_to is not None:
                         label = "Veg" if auto_switched_to == "veg" else "Non-Veg"
                         default_reply = f"Switched to {label} mode! {default_reply}"
+                    note_parts: list[str] = []
+                    if auto_switched_to is not None:
+                        note_parts.append(
+                            f"You automatically switched temporary food mode to "
+                            f"{'Veg' if auto_switched_to == 'veg' else 'Non-Veg'} "
+                            "for this request (saved profile, cart, and allergies unchanged). "
+                            "Briefly mention the mode switch naturally."
+                        )
+                    if is_rejection_turn:
+                        returned_types = sorted({d.veg_type.value for d in recommendations})
+                        note_parts.append(
+                            f"Fresh alternative dishes ARE returned (veg_types: "
+                            f"{', '.join(returned_types)}). Describe ONLY these returned "
+                            "alternatives accurately — do NOT say you had trouble finding "
+                            "options or claim any dietary type is unavailable."
+                        )
                     assistant_message = self._compose_grounded_reply(
                         user_message=payload.message,
                         intent=intent,
@@ -1660,18 +2018,16 @@ class TwiggyAgentOrchestrator:
                         recommendations=recommendations,
                         referenced_dishes=[],
                         history=[]
-                        if (dish_intent_changed or auto_switched_to is not None)
+                        if (
+                            dish_intent_changed
+                            or auto_switched_to is not None
+                            or is_rejection_turn
+                        )
                         else state.history[:-1],
                         order_confirmed=False,
                         fallback_text=default_reply,
-                        extra_note=(
-                            f"You automatically switched temporary food mode to "
-                            f"{'Veg' if auto_switched_to == 'veg' else 'Non-Veg'} "
-                            "for this request (saved profile, cart, and allergies unchanged). "
-                            "Briefly mention the mode switch naturally."
-                            if auto_switched_to is not None
-                            else None
-                        ),
+                        extra_note=" ".join(note_parts) if note_parts else None,
+                        strip_shortlist=is_rejection_turn,
                     )
                     # Only ask a clarifying question when genuinely helpful.
                     if not clarifying_questions and not constraints.city:
@@ -1773,6 +2129,7 @@ class TwiggyAgentOrchestrator:
         fallback_text: str,
         extra_note: str | None = None,
         prior_recommendations: Sequence[ShortlistItem] = (),
+        strip_shortlist: bool = False,
     ) -> str:
         """Ask the LLM to compose a warm grounded reply if available; else use fallback_text."""
         if self.provider is None or not self.provider.is_available():
@@ -1786,7 +2143,7 @@ class TwiggyAgentOrchestrator:
                 *[str(d.get("restaurant_id") or "") for d in referenced_dishes],
             ]
         )
-        if is_reference_intent or is_zero_match:
+        if is_reference_intent or is_zero_match or strip_shortlist:
             # Strip full shortlist so the synthesizer cannot leak unrelated prior dishes.
             constraints_snap.pop("last_recommendations", None)
 
@@ -1825,19 +2182,36 @@ class TwiggyAgentOrchestrator:
             or "order has been confirmed" in lowered
         ):
             return fallback_text
-        # Never allow false "no matching dishes" prose when real cards ARE being returned.
-        if recommendations and any(
-            phrase in lowered
-            for phrase in (
+        # Never allow false "no matching dishes" / contradictory prose when real cards ARE shown.
+        if recommendations:
+            returned_veg_types = {d.veg_type.value for d in recommendations}
+            contradictory_phrases = (
                 "couldn't find any",
                 "could not find any",
                 "no matching",
                 "currently no ",
                 "don't have any",
                 "do not have any",
+                "trouble finding",
+                "unable to find",
+                "couldn't locate",
+                "could not locate",
+                "aren't any",
             )
-        ):
-            return fallback_text
+            if any(phrase in lowered for phrase in contradictory_phrases):
+                return fallback_text
+            if (
+                returned_veg_types == {"veg"}
+                and any(
+                    tok in lowered
+                    for tok in (
+                        "non-vegetarian options",
+                        "non-veg options",
+                        "nonveg options",
+                    )
+                )
+            ):
+                return fallback_text
         # Strict zero-match isolation: never mention unrelated prior shortlist dishes/restaurants.
         if is_zero_match:
             user_lower = user_message.lower()
@@ -1896,6 +2270,63 @@ class TwiggyAgentOrchestrator:
                 for d in res.get("items", []):
                     by_id.setdefault(d["id"], DishRead.model_validate(d))
         return [by_id[did] for did in dish_ids if did in by_id]
+
+    def _search_by_mood(
+        self,
+        constraints: ConversationConstraints,
+        *,
+        mood: str,
+        sort_by: str = "rating",
+        tool_trace: list[str],
+        exclude_ids: set[str] | None = None,
+    ) -> list[DishRead]:
+        """Select real DB dishes matching an occasion/mood without fabricating categories."""
+        keywords = _MOOD_DISH_KEYWORDS.get(mood.lower(), ())
+        if not keywords:
+            return []
+        pool_by_id: dict[str, DishRead] = {}
+        for kw in keywords:
+            args: dict[str, Any] = {
+                "query": kw,
+                "only_open_restaurants": True,
+                "sort_by": sort_by,
+                "limit": MAX_NEARBY_RESTAURANTS,
+            }
+            _apply_location_filters(args, constraints)
+            if constraints.diet_type:
+                args["diet_type"] = constraints.diet_type
+            if constraints.excluded_allergens:
+                args["excluded_allergens"] = constraints.excluded_allergens
+            if constraints.budget:
+                args["max_price"] = constraints.budget
+            if constraints.min_spice_level is not None:
+                args["min_spice_level"] = constraints.min_spice_level
+            if constraints.max_spice_level is not None:
+                args["max_spice_level"] = constraints.max_spice_level
+            res = self.executor.execute_tool("search_dishes", args)
+            tool_trace.append("search_dishes")
+            if res.get("ok"):
+                for raw in res.get("items", []):
+                    dish = DishRead.model_validate(raw)
+                    if kw in dish.name.lower():
+                        pool_by_id.setdefault(dish.id, dish)
+        pool = list(pool_by_id.values())
+        pool.sort(
+            key=lambda d: (d.price, -d.rating, d.id)
+            if sort_by == "price_asc"
+            else (
+                (d.distance_km if d.distance_km is not None else float("inf"), -d.rating, d.id)
+                if sort_by == "distance"
+                else (-d.rating, d.price, d.id)
+            )
+        )
+        blocked_ids = set(constraints.rejected_dish_ids) | set(exclude_ids or set())
+        return _select_diverse_dishes(
+            pool,
+            rejected_ids=blocked_ids,
+            rejected_keywords=constraints.rejected_keywords,
+            limit=5,
+        )
 
     def _search_by_cuisine(
         self,
@@ -2179,6 +2610,15 @@ class TwiggyAgentOrchestrator:
             if (extracted.wants_surprise or extracted.search_query)
             else constraints.last_requested_category
         )
+        active_mood = (
+            constraints.food_mood
+            if (
+                not effective_query
+                and not effective_category
+                and constraints.food_mood in _MOOD_DISH_KEYWORDS
+            )
+            else None
+        )
         recs: list[DishRead] = []
         if effective_category:
             recs = self._search_by_category(
@@ -2200,6 +2640,13 @@ class TwiggyAgentOrchestrator:
                 for d in recs
                 if _matches_strict_intent(d, query=effective_query, category=None)
             ]
+        elif active_mood:
+            recs = self._search_by_mood(
+                constraints,
+                mood=active_mood,
+                sort_by=sort_by,
+                tool_trace=tool_trace,
+            )
         else:
             if extracted.cuisine:
                 recs = self._search_by_cuisine(
@@ -2261,8 +2708,13 @@ class TwiggyAgentOrchestrator:
 
         count = len(recs)
         label = "option" if count == 1 else "options"
-        mood = extracted.mood
-        if mood == "happy":
+        mood = extracted.mood or constraints.food_mood
+        if mood == "romantic":
+            opener = (
+                f"Setting the mood for a lovely date night! "
+                f"Here are {count} delicious {label}"
+            )
+        elif mood == "happy":
             opener = (
                 f"That's lovely! Let's celebrate with something special — "
                 f"here are {count} delicious {label}"
