@@ -43,6 +43,7 @@ from app.agent.state import (
     InMemoryConversationStore,
     ShortlistItem,
     merge_constraints,
+    reset_search_context,
 )
 from app.core.security import DIETARY_SAFETY_DISCLAIMER
 from app.mcp.executor import TOOL_NAMES, TwiggyMCPExecutor, export_tool_schemas
@@ -857,37 +858,72 @@ class TwiggyAgentOrchestrator:
                     requested_diet = target_diet
                     state.constraints.pending_diet_override = None
 
-            # 5. Apply topic switch / rejections / "make it cheaper" BEFORE planning.
-            if extracted.wants_surprise and not (
+            # 5. Detect whether the user switched to a genuinely new food intent BEFORE
+            # merging search-scoped constraints (budget, spice, cuisine, mood, rejections).
+            # Global safety state (diet/profile, allergens, city/10km coords, explicit
+            # conversation_budget) is NEVER cleared by reset_search_context().
+            prev_query = state.constraints.last_search_query
+            prev_category = state.constraints.last_requested_category
+            prev_budget = state.constraints.budget
+            prior_recommendations = list(state.constraints.last_recommendations)
+            is_new_occasion_mood = (
+                extracted.mood in _OCCASION_MOODS
+                and not extracted.search_query
+                and not extracted.requested_category
+                and not extracted.is_spice_modifier
+            )
+            query_changed = bool(
+                extracted.search_query
+                and (
+                    (prev_query and prev_query.lower() != extracted.search_query.lower())
+                    or (prev_category and prev_category != extracted.requested_category)
+                    or (
+                        not prev_query
+                        and not prev_category
+                        and (
+                            state.constraints.food_mood is not None
+                            or state.constraints.budget is not None
+                            or bool(state.constraints.rejected_dish_ids)
+                            or bool(state.constraints.last_recommendations)
+                        )
+                    )
+                )
+            )
+            category_changed = bool(
+                extracted.requested_category
+                and not extracted.search_query
+                and (prev_category != extracted.requested_category or prev_query is not None)
+            )
+            cuisine_changed = bool(
+                extracted.cuisine
+                and not extracted.search_query
+                and not extracted.requested_category
+                and (prev_query is not None or prev_category is not None)
+            )
+            explicit_topic_switch = bool(
+                extracted.topic_switch
+                and (
+                    extracted.search_query
+                    or extracted.requested_category
+                    or extracted.cuisine
+                    or extracted.mood in ("sweet", "light", *_OCCASION_MOODS)
+                )
+            )
+            dish_intent_changed = (
+                query_changed
+                or category_changed
+                or is_new_occasion_mood
+                or cuisine_changed
+                or explicit_topic_switch
+            )
+            if dish_intent_changed:
+                reset_search_context(state.constraints)
+            elif extracted.wants_surprise and not (
                 extracted.search_query or extracted.requested_category
             ):
                 state.constraints.last_search_query = None
                 state.constraints.last_requested_category = None
                 state.constraints.cuisine = None
-            elif extracted.topic_switch:
-                if extracted.search_query or extracted.requested_category:
-                    state.constraints.last_search_query = extracted.search_query
-                    state.constraints.last_requested_category = extracted.requested_category
-                    state.constraints.cuisine = extracted.cuisine
-                elif extracted.cuisine:
-                    state.constraints.cuisine = extracted.cuisine
-                    state.constraints.last_search_query = None
-                    state.constraints.last_requested_category = None
-                elif extracted.mood == "sweet":
-                    state.constraints.cuisine = "Desserts"
-                    state.constraints.last_search_query = None
-                    state.constraints.last_requested_category = "desserts"
-                elif extracted.mood == "light":
-                    state.constraints.cuisine = "Healthy"
-                    state.constraints.last_search_query = None
-                    state.constraints.last_requested_category = None
-                state.constraints.current_topic = (
-                    extracted.requested_category
-                    or extracted.search_query
-                    or extracted.cuisine
-                    or extracted.mood
-                    or "discovery"
-                )
 
             if extracted.avoid_keywords:
                 merged_avoid = sorted(
@@ -898,19 +934,33 @@ class TwiggyAgentOrchestrator:
                 if state.constraints.last_search_query in merged_avoid:
                     state.constraints.last_search_query = None
 
-            if extracted.rejects_previous and state.constraints.last_recommendations:
+            if (
+                not dish_intent_changed
+                and extracted.rejects_previous
+                and state.constraints.last_recommendations
+            ):
                 existing_rej = set(state.constraints.rejected_dish_ids)
                 for item in state.constraints.last_recommendations:
                     existing_rej.add(item.dish_id)
                 state.constraints.rejected_dish_ids = list(existing_rej)[-60:]
 
-            cheaper_budget = self._compute_cheaper_budget(
-                state.constraints,
-                wants_cheaper=extracted.wants_cheaper,
-                explicit_budget=payload.max_price or extracted.budget,
+            explicit_turn_budget = payload.max_price or extracted.budget
+            cheaper_budget = (
+                explicit_turn_budget
+                if dish_intent_changed
+                else self._compute_cheaper_budget(
+                    state.constraints,
+                    wants_cheaper=extracted.wants_cheaper,
+                    explicit_budget=explicit_turn_budget,
+                )
+            )
+            turn_budget_scope = (
+                extracted.budget_scope
+                if explicit_turn_budget is not None
+                else None
             )
 
-            # 6. Merge structured request fields + user text extraction monotonically.
+            # 6. Merge structured request fields + user text extraction.
             # Explicit city in message always wins over ambient header city.
             prev_city = state.constraints.city
             prev_lat = state.constraints.delivery_lat
@@ -930,6 +980,7 @@ class TwiggyAgentOrchestrator:
                 min_spice_level=extracted.min_spice_level,
                 max_spice_level=extracted.max_spice_level,
                 budget=cheaper_budget,
+                budget_scope=turn_budget_scope,
                 quantity=extracted.quantity,
                 selected_restaurant_id=extracted.restaurant_id,
                 selected_dish_id=extracted.dish_id,
@@ -944,56 +995,35 @@ class TwiggyAgentOrchestrator:
                 extracted.mood in _OCCASION_MOODS or not state.constraints.food_mood
             ):
                 state.constraints.food_mood = extracted.mood
-            prev_query = state.constraints.last_search_query
-            prev_category = state.constraints.last_requested_category
-            prior_recommendations = list(state.constraints.last_recommendations)
-            dish_intent_changed = False
-            is_new_occasion_mood = (
-                extracted.mood in _OCCASION_MOODS
-                and not extracted.search_query
-                and not extracted.requested_category
-                and not extracted.is_spice_modifier
-            )
             if location_changed and prev_city is not None:
                 state.constraints.last_recommendations = []
             if extracted.search_query:
-                if prev_query and prev_query.lower() != extracted.search_query.lower():
-                    dish_intent_changed = True
-                if prev_category and prev_category != extracted.requested_category:
-                    dish_intent_changed = True
                 state.constraints.last_search_query = extracted.search_query
                 state.constraints.last_requested_category = extracted.requested_category
-                if extracted.mood is None:
-                    state.constraints.food_mood = None
-                if extracted.cuisine is None and dish_intent_changed:
-                    state.constraints.cuisine = None
-                if dish_intent_changed or auto_switched_to is not None:
-                    # Drop previous dish cards so e.g. Butter Chicken can NEVER reappear
-                    # when the user moves to Paneer Butter Masala.
-                    state.constraints.last_recommendations = []
+                state.constraints.current_topic = extracted.search_query
             elif extracted.requested_category:
-                if prev_category != extracted.requested_category or prev_query is not None:
-                    dish_intent_changed = True
-                    state.constraints.last_recommendations = []
                 state.constraints.last_requested_category = extracted.requested_category
                 state.constraints.last_search_query = None
-                if extracted.mood is None:
-                    state.constraints.food_mood = None
+                state.constraints.current_topic = extracted.requested_category
             elif is_new_occasion_mood:
-                # A new mood/occasion request (e.g. "romantic", "tired", "happy") replaces
-                # any stale dish/category/cuisine intent so previous cards never repeat.
-                dish_intent_changed = True
                 state.constraints.last_search_query = None
                 state.constraints.last_requested_category = None
-                state.constraints.cuisine = None
-                state.constraints.last_recommendations = []
                 state.constraints.current_topic = extracted.mood
+            elif explicit_topic_switch:
+                if extracted.cuisine:
+                    state.constraints.cuisine = extracted.cuisine
+                elif extracted.mood == "sweet":
+                    state.constraints.cuisine = "Desserts"
+                    state.constraints.last_requested_category = "desserts"
+                elif extracted.mood == "light":
+                    state.constraints.cuisine = "Healthy"
+                state.constraints.current_topic = (
+                    extracted.cuisine or extracted.mood or "discovery"
+                )
             elif extracted.cuisine and not extracted.search_query:
-                if prev_query is not None or prev_category is not None:
-                    dish_intent_changed = True
-                    state.constraints.last_recommendations = []
                 state.constraints.last_search_query = None
                 state.constraints.last_requested_category = None
+                state.constraints.current_topic = extracted.cuisine
 
             # Sync executor defaults so every MCP tool call inherits authoritative constraints.
             ctx.default_diet_type = state.constraints.diet_type
@@ -1053,6 +1083,7 @@ class TwiggyAgentOrchestrator:
                 dish_intent_changed=dish_intent_changed,
                 prior_recommendations=prior_recommendations,
                 prior_search_query=prev_query,
+                prior_budget=prev_budget,
             )
         finally:
             ctx.default_diet_type = orig_ctx_diet
@@ -1440,6 +1471,7 @@ class TwiggyAgentOrchestrator:
         dish_intent_changed: bool = False,
         prior_recommendations: Sequence[ShortlistItem] = (),
         prior_search_query: str | None = None,
+        prior_budget: int | None = None,
     ) -> ChatResponse:
         constraints: ConversationConstraints = state.constraints
         mode = "deterministic_fallback"
@@ -1528,12 +1560,23 @@ class TwiggyAgentOrchestrator:
                 and not extracted.requested_category
                 and extracted.mood not in _OCCASION_MOODS
             )
-            ai_cleared_intent = (not is_pure_refinement) and bool(
-                plan.clear_previous_intent
-                or (
-                    ai_turn_type in ("topic_change", "new_request")
-                    and llm_c.topic_switch
+            llm_new_dish = (
+                llm_c.active_dish_query.strip()
+                if (llm_c.active_dish_query and llm_c.active_dish_query.strip())
+                else None
+            )
+            llm_dish_differs = bool(
+                llm_new_dish
+                and (
+                    not prior_query_for_guard
+                    or llm_new_dish.lower() != prior_query_for_guard.strip().lower()
                 )
+            )
+            ai_cleared_intent = (not is_pure_refinement) and (not is_rejection_turn) and bool(
+                plan.clear_previous_intent
+                or ai_turn_type == "topic_change"
+                or llm_c.topic_switch
+                or (ai_turn_type == "new_request" and llm_dish_differs)
             )
             if (
                 is_rejection_turn
@@ -1547,18 +1590,61 @@ class TwiggyAgentOrchestrator:
             if is_pure_refinement and prior_query_for_guard and not effective_query:
                 effective_query = prior_query_for_guard
                 constraints.last_search_query = prior_query_for_guard
+            resolved_new_query = extracted.search_query or _sanitize_search_query(
+                llm_new_dish, None
+            )
             if ai_cleared_intent:
                 dish_intent_changed = True
-                # Clear PREVIOUS intent while preserving the CURRENT turn's own intent!
-                constraints.last_search_query = extracted.search_query
+                # Clear ALL previous dish-specific context (budget, spice, mood, cuisine,
+                # rejections, shortlist, selection) while preserving global safety,
+                # 10 km location, and explicit conversation_budget.
+                reset_search_context(constraints)
+                constraints.last_search_query = resolved_new_query
                 constraints.last_requested_category = extracted.requested_category
-                constraints.cuisine = extracted.cuisine
-                constraints.food_mood = extracted.mood
-                constraints.last_recommendations = []
-                if not extracted.search_query:
-                    effective_query = None
-                if not extracted.requested_category:
-                    effective_category = None
+                constraints.cuisine = extracted.cuisine or llm_c.cuisine
+                constraints.food_mood = extracted.mood or llm_c.mood
+                constraints.current_topic = (
+                    extracted.requested_category
+                    or resolved_new_query
+                    or constraints.cuisine
+                    or constraints.food_mood
+                )
+                effective_query = resolved_new_query
+                effective_category = extracted.requested_category
+
+            # On a brand-new food intent, ignore any stale budget/spice echoed by the LLM
+            # from the previous search unless the current user message specified them (or
+            # explicitly set a conversation-wide budget).
+            current_turn_has_budget = bool(payload.max_price or extracted.budget)
+            llm_budget_to_merge: int | None = None
+            llm_budget_scope_to_merge: str | None = llm_c.budget_scope
+            if llm_c.budget is not None and llm_c.budget > 0 and (
+                current_turn_has_budget
+                or llm_c.budget_scope == "conversation"
+                or (not ai_cleared_intent and not dish_intent_changed)
+                or prior_budget is None
+                or llm_c.budget != prior_budget
+            ):
+                llm_budget_to_merge = llm_c.budget
+            if current_turn_has_budget and extracted.budget_scope == "conversation":
+                llm_budget_scope_to_merge = "conversation"
+
+            llm_min_spice = (
+                llm_c.min_spice_level
+                if (
+                    extracted.min_spice_level is not None
+                    or (not ai_cleared_intent and not dish_intent_changed)
+                )
+                else None
+            )
+            llm_max_spice = (
+                llm_c.max_spice_level
+                if (
+                    extracted.max_spice_level is not None
+                    or (not ai_cleared_intent and not dish_intent_changed)
+                )
+                else None
+            )
 
             # Merge ONLY safe LLM-extracted fields (never relax diet via LLM alone,
             # never accept delivery_address from LLM output, and only trust allergen
@@ -1569,12 +1655,21 @@ class TwiggyAgentOrchestrator:
                 city=llm_c.city,
                 diet_type=llm_c.diet_type,
                 cuisine=llm_c.cuisine,
-                budget=llm_c.budget,
+                budget=llm_budget_to_merge,
+                budget_scope=llm_budget_scope_to_merge,
                 quantity=llm_c.quantity,
-                min_spice_level=llm_c.min_spice_level,
-                max_spice_level=llm_c.max_spice_level,
-                selected_restaurant_id=llm_c.selected_restaurant_id,
-                selected_dish_id=llm_c.selected_dish_id,
+                min_spice_level=llm_min_spice,
+                max_spice_level=llm_max_spice,
+                selected_restaurant_id=(
+                    llm_c.selected_restaurant_id
+                    if not (ai_cleared_intent or dish_intent_changed)
+                    else None
+                ),
+                selected_dish_id=(
+                    llm_c.selected_dish_id
+                    if not (ai_cleared_intent or dish_intent_changed)
+                    else None
+                ),
             )
             # Keep frontend Veg toggle synchronized when AI detects a stricter veg refinement
             # (e.g. "Something similar, but vegetarian"). Never silently relaxes veg -> nonveg.
@@ -1727,6 +1822,25 @@ class TwiggyAgentOrchestrator:
                         output_limit = requested_limit
                     if call.name == "search_dishes":
                         safe_args["limit"] = MAX_NEARBY_RESTAURANTS
+                        if (
+                            (ai_cleared_intent or dish_intent_changed)
+                            and constraints.budget is None
+                        ):
+                            # Never allow a stale prior-search max_price echoed by the LLM to
+                            # restrict a newly switched dish search.
+                            safe_args.pop("max_price", None)
+                        if (
+                            (ai_cleared_intent or dish_intent_changed)
+                            and constraints.min_spice_level is None
+                            and extracted.min_spice_level is None
+                        ):
+                            safe_args.pop("min_spice_level", None)
+                        if (
+                            (ai_cleared_intent or dish_intent_changed)
+                            and constraints.max_spice_level is None
+                            and extracted.max_spice_level is None
+                        ):
+                            safe_args.pop("max_spice_level", None)
                         if extracted.wants_cheaper or llm_c.price_adjustment == "cheaper":
                             safe_args["sort_by"] = "price_asc"
                         elif (
@@ -1816,7 +1930,10 @@ class TwiggyAgentOrchestrator:
                 if pooled_by_id:
                     pooled_list = list(pooled_by_id.values())
                     blocked_ids = set(constraints.rejected_dish_ids)
-                    if ai_cleared_intent or dish_intent_changed:
+                    # Exclude prior shortlist cards on mood/occasion switches or rejections,
+                    # but NEVER hide a dish the user explicitly asked for by name (e.g.
+                    # requesting "Find Gulab Jamun" after it appeared in a romantic shortlist).
+                    if (ai_cleared_intent or dish_intent_changed) and not effective_query:
                         blocked_ids |= prior_rec_ids
                     if extracted.wants_cheaper or llm_c.price_adjustment == "cheaper":
                         pooled_list.sort(key=lambda d: (d.price, -d.rating, d.id))
@@ -2027,7 +2144,9 @@ class TwiggyAgentOrchestrator:
                         order_confirmed=False,
                         fallback_text=default_reply,
                         extra_note=" ".join(note_parts) if note_parts else None,
-                        strip_shortlist=is_rejection_turn,
+                        strip_shortlist=bool(
+                            is_rejection_turn or dish_intent_changed or ai_cleared_intent
+                        ),
                     )
                     # Only ask a clarifying question when genuinely helpful.
                     if not clarifying_questions and not constraints.city:

@@ -48,6 +48,15 @@ _BUDGET_RE = re.compile(
     re.IGNORECASE,
 )
 _RUPEE_RE = re.compile(r"(?:rs\.?|inr|₹)\s*(\d{2,5})", re.IGNORECASE)
+_CONVERSATION_BUDGET_RE = re.compile(
+    r"\b(?:across\s+(?:all|every)\s+(?:searches|orders|options|dishes)|"
+    r"for\s+(?:all|every)\s+(?:searches|orders|options|dishes)|"
+    r"(?:whole|entire|rest\s+of\s+(?:the|this))\s+conversation|"
+    r"throughout\s+(?:the|this)\s+conversation|"
+    r"always\s+(?:under|below|within)|"
+    r"keep\s+(?:everything|all\s+(?:options|searches|dishes))\s+(?:under|below|within))\b",
+    re.IGNORECASE,
+)
 _QTY_RE = re.compile(
     r"\b(?:order|want|get|give me|make it)\s+(\d{1,2})\b"
     r"|\b(\d{1,2})\s+(?:plates|bowls|biryanis|dosas|orders|items)\b",
@@ -314,6 +323,7 @@ class ExtractedConstraints:
     min_spice_level: int | None = None
     max_spice_level: int | None = None
     budget: int | None = None
+    budget_scope: str | None = None
     quantity: int | None = None
     restaurant_id: str | None = None
     dish_id: str | None = None
@@ -465,11 +475,15 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         min_spice = 3
 
     budget: int | None = None
+    budget_scope: str | None = None
     b_match = _BUDGET_RE.search(text) or _RUPEE_RE.search(text)
     if b_match:
         value = int(b_match.group(1))
         if value > 0:
             budget = value
+            budget_scope = (
+                "conversation" if _CONVERSATION_BUDGET_RE.search(lowered) else "search"
+            )
 
     quantity: int | None = None
     q_match = _QTY_RE.search(text)
@@ -606,6 +620,7 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         min_spice_level=min_spice,
         max_spice_level=max_spice,
         budget=budget,
+        budget_scope=budget_scope,
         quantity=quantity,
         restaurant_id=r_match.group(1).upper() if r_match else None,
         dish_id=d_match.group(1).upper() if d_match else None,

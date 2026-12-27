@@ -262,12 +262,14 @@ def test_bidirectional_mode_switching_matrix(
     )
     assert t4.explore_mode == "veg"
     assert t4.pending_mode_switch is None
-    assert t4.active_constraints["budget"] == 250
+    # Switching to a new explicit dish clears the previous search's temporary ₹250 budget
+    # while preserving global allergens ("peanut") and updating the active dish query.
+    assert t4.active_constraints["budget"] is None
     assert t4.active_constraints["last_search_query"] == "paneer butter masala"
     assert "peanut" in t4.active_constraints["excluded_allergens"]
+    assert t4.recommendations
     assert all("paneer butter masala" in d.name.lower() for d in t4.recommendations)
     assert all("butter chicken" not in d.name.lower() for d in t4.recommendations)
-    assert all(int(d.price) <= 250 for d in t4.recommendations)
     assert all("peanut" not in [a.lower() for a in d.allergens] for d in t4.recommendations)
 
     # Non-Veg mode: meat dishes remain Non-Veg without switching (fish curry has 0 DB matches).

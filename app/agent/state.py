@@ -108,6 +108,11 @@ class ConversationConstraints:
     min_spice_level: int | None = None
     max_spice_level: int | None = None
     budget: int | None = None
+    # Explicit conversation-wide budget (set ONLY when the user clearly states it
+    # applies across searches/throughout the conversation). Search-specific budgets
+    # live solely in `budget` and are cleared whenever a new food intent begins.
+    conversation_budget: int | None = None
+    budget_scope: str | None = None
     quantity: int | None = None
     # Rich conversational memory
     food_mood: str | None = None
@@ -148,6 +153,8 @@ class ConversationConstraints:
             "min_spice_level": self.min_spice_level,
             "max_spice_level": self.max_spice_level,
             "budget": self.budget,
+            "conversation_budget": self.conversation_budget,
+            "budget_scope": self.budget_scope,
             "quantity": self.quantity,
             "food_mood": self.food_mood,
             "current_topic": self.current_topic,
@@ -175,6 +182,33 @@ class ConversationConstraints:
         return data
 
 
+def reset_search_context(constraints: ConversationConstraints) -> None:
+    """Clear dish-specific search context while preserving global safety and location state.
+
+    Never clears:
+    - Delivery location (`city`, `delivery_address`, `delivery_lat`, `delivery_lng`)
+    - Dietary & allergy restrictions (`diet_type`, `profile_diet_type`, `excluded_allergens`,
+      `explore_mode`, `profile_diet_override_confirmed`)
+    - Explicit conversation-wide budget (`conversation_budget`)
+    - Pending/completed order state (`pending_order_id`, `awaiting_confirmation`, `last_order_*`)
+    """
+    constraints.last_search_query = None
+    constraints.last_requested_category = None
+    constraints.cuisine = None
+    constraints.food_mood = None
+    constraints.current_topic = None
+    constraints.budget = constraints.conversation_budget
+    constraints.budget_scope = "conversation" if constraints.conversation_budget else None
+    constraints.min_spice_level = None
+    constraints.max_spice_level = None
+    constraints.rejected_dish_ids = []
+    constraints.rejected_keywords = []
+    constraints.last_recommendations = []
+    constraints.last_pending_questions = []
+    constraints.selected_restaurant_id = None
+    constraints.selected_dish_id = None
+
+
 def merge_constraints(
     existing: ConversationConstraints,
     *,
@@ -188,6 +222,7 @@ def merge_constraints(
     min_spice_level: int | None = None,
     max_spice_level: int | None = None,
     budget: int | None = None,
+    budget_scope: str | None = None,
     quantity: int | None = None,
     selected_restaurant_id: str | None = None,
     selected_dish_id: str | None = None,
@@ -208,9 +243,27 @@ def merge_constraints(
             if existing.diet_type is None or allow_diet_relaxation or is_stricter:
                 new_diet = candidate
 
-    # Budget is preserved across follow-ups; when both exist, retain the tighter limit
-    # only if the existing limit is absent or caller explicitly sets a new positive budget.
-    new_budget = budget if (budget is not None and budget > 0) else existing.budget
+    # Budget is preserved across follow-ups within the same search; search-specific budgets
+    # are cleared by `reset_search_context()` on new food intents, while explicit
+    # `conversation_budget` persists across searches.
+    new_budget: int | None
+    new_conversation_budget = existing.conversation_budget
+    new_budget_scope = existing.budget_scope
+    if budget is not None and budget > 0:
+        new_budget = budget
+        if budget_scope == "conversation":
+            new_conversation_budget = budget
+            new_budget_scope = "conversation"
+        elif new_budget_scope != "conversation" or budget_scope == "search":
+            new_budget_scope = "search"
+    else:
+        new_budget = (
+            existing.budget if existing.budget is not None else existing.conversation_budget
+        )
+        if new_budget is None:
+            new_budget_scope = None
+        elif new_budget == new_conversation_budget and new_conversation_budget is not None:
+            new_budget_scope = "conversation"
 
     # Preserve spice bounds monotonically unless the new turn explicitly introduces
     # a conflicting bound (e.g., "spicy" after an earlier "mild" turn).
@@ -274,6 +327,8 @@ def merge_constraints(
         min_spice_level=new_min_spice,
         max_spice_level=new_max_spice,
         budget=new_budget,
+        conversation_budget=new_conversation_budget,
+        budget_scope=new_budget_scope,
         quantity=quantity if (quantity is not None and quantity > 0) else existing.quantity,
         food_mood=existing.food_mood,
         current_topic=existing.current_topic,

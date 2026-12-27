@@ -107,6 +107,8 @@ AGENT_SYSTEM_PROMPT = (
     '    "excluded_allergens": string[],\n'
     '    "cuisine": string | null,\n'
     '    "budget": positive integer | null,\n'
+    '    "budget_scope": "search" | "conversation" | null,\n'
+    '    "active_dish_query": string | null,\n'
     '    "quantity": positive integer | null,\n'
     '    "min_spice_level": 0..5 | null,\n'
     '    "max_spice_level": 0..5 | null,\n'
@@ -130,9 +132,16 @@ AGENT_SYSTEM_PROMPT = (
     "`last_requested_category` / `food_mood`, set `clear_previous_intent: false`, keep "
     "`search_dishes.query` set to `active_constraints.last_search_query` when present, and "
     "never broaden to unrelated dishes unless the user explicitly asks for alternatives.\n"
-    "   - `topic_change` / `new_request`: new dish, category, or occasion ('actually, something "
-    "romantic', 'sweets', 'desserts', 'butter chicken') — set `clear_previous_intent: true`, "
-    "`topic_switch: true`, and NEVER repeat the previous turn's dish query.\n"
+    "   - `topic_change` / `new_request`: ANY genuinely new dish, food item, category, or "
+    "occasion (e.g., Biryani -> Paneer Butter Masala, Paneer -> Gulab Jamun, Chicken -> Pizza, "
+    "Desserts -> South Indian breakfast, or a fresh dish request after a zero-result search or "
+    "rejection) — ALWAYS set `clear_previous_intent: true`, `topic_switch: true`, set "
+    "`active_dish_query` to the newly requested dish name when specific, and DO NOT carry over "
+    "the previous search's dish query, temporary budget, cuisine, mood, spice bounds, or "
+    "rejections into your tool calls.\n"
+    "   - `budget_scope`: set `\"conversation\"` ONLY if the user explicitly says the budget "
+    "applies across all searches or the entire conversation; otherwise set `\"search\"` so "
+    "temporary budgets never contaminate unrelated future dish searches.\n"
     "   - `rejection`: 'not that', 'none of these', 'something else' — set `reject_previous: true` "
     "and search for fresh alternatives.\n"
     "   - `clarification`: genuinely ambiguous context ('ordering for my girlfriend', 'help me "
@@ -227,6 +236,8 @@ class ExtractedPlanConstraints(BaseModel):
     excluded_allergens: list[str] = Field(default_factory=list)
     cuisine: str | None = None
     budget: int | None = Field(default=None, gt=0)
+    budget_scope: Literal["search", "conversation"] | None = None
+    active_dish_query: str | None = None
     quantity: int | None = Field(default=None, gt=0)
     min_spice_level: int | None = Field(default=None, ge=0, le=5)
     max_spice_level: int | None = Field(default=None, ge=0, le=5)
