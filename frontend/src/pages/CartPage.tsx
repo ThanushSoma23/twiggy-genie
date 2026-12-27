@@ -10,6 +10,7 @@ export function CartPage() {
     isLoadingCatalog,
     getRestaurantById,
     deliveryDestinations,
+    groupOrder,
     assignCartItemDestination,
     cart,
     cartValidationErrors,
@@ -92,7 +93,19 @@ export function CartPage() {
           ).map(([destId, destItems]) => {
             const dest =
               deliveryDestinations.find((d) => d.id === destId) ?? deliveryDestinations[0];
-            const destTitle = dest ? `${dest.label} · ${dest.city}` : 'Delivery location';
+            const rcp = groupOrder?.recipients.find((r) => r.id === destId);
+            const destTitle = rcp
+              ? `${rcp.name} · ${rcp.city}`
+              : dest
+                ? `${dest.label} · ${dest.city}`
+                : 'Delivery location';
+            const destSubtitle = rcp?.address || dest?.address || '';
+            const destMeta = [
+              rcp?.phone || dest?.recipientPhone,
+              rcp?.instructions || dest?.deliveryInstructions,
+            ]
+              .filter(Boolean)
+              .join(' · ');
             const destSubtotal = destItems.reduce(
               (sum, i) => sum + i.dish.price * i.quantity,
               0,
@@ -103,13 +116,16 @@ export function CartPage() {
                   <div className="min-w-0">
                     <p className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-gold">
                       <MapPin className="h-3 w-3" />
-                      Delivering to
+                      {rcp ? `${groupOrder?.occasion || 'Group order'} · Recipient` : 'Delivering to'}
                     </p>
                     <p className="truncate font-serif text-lg font-semibold text-white">
                       {destTitle}
                     </p>
-                    {dest?.address && (
-                      <p className="truncate text-[11px] text-cream/80">{dest.address}</p>
+                    {destSubtitle && (
+                      <p className="truncate text-[11px] text-cream/85">{destSubtitle}</p>
+                    )}
+                    {destMeta && (
+                      <p className="truncate text-[10px] text-cream/70">{destMeta}</p>
                     )}
                   </div>
                   <span className="shrink-0 rounded-full bg-white/10 px-3 py-1 text-xs font-semibold text-cream">

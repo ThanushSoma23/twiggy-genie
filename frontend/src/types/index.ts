@@ -64,6 +64,31 @@ export interface DeliveryDestination {
   lat?: number | null;
   lng?: number | null;
   isPrimary?: boolean;
+  recipientName?: string;
+  recipientPhone?: string;
+  deliveryInstructions?: string;
+}
+
+export interface GroupRecipient {
+  id: string;
+  name: string;
+  phone: string;
+  city: string;
+  address: string;
+  instructions: string;
+  lat?: number | null;
+  lng?: number | null;
+  dietType?: DietType | null;
+}
+
+export interface GroupOrderDraft {
+  id: string;
+  name: string;
+  occasion: string;
+  activeRecipientId: string | null;
+  recipients: GroupRecipient[];
+  status: 'draft' | 'confirmed';
+  checkoutGroupId?: string | null;
 }
 
 export interface CartItem {
@@ -118,6 +143,15 @@ export interface DemoOrder {
   etaMinutes: number;
   etaIsProvisional?: boolean;
   createdAt: string;
+  checkoutGroupId?: string | null;
+  groupOrderId?: string | null;
+  groupOrderName?: string | null;
+  groupOccasion?: string | null;
+  recipientId?: string | null;
+  recipientName?: string | null;
+  recipientPhone?: string | null;
+  recipientCity?: string | null;
+  deliveryInstructions?: string | null;
 }
 
 export interface ChatMessage {

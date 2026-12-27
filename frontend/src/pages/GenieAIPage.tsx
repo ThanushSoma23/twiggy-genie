@@ -1,14 +1,15 @@
-import { Plus, RotateCcw, Send, Sparkles } from 'lucide-react';
+import { Plus, RotateCcw, Send, Sparkles, Users } from 'lucide-react';
 import { FormEvent, useEffect, useRef, useState } from 'react';
+import { GroupOrderPanel } from '../components/group/GroupOrderPanel';
 import { useAppState } from '../context/AppContext';
 import { DISHES, formatINR } from '../data/mockData';
 import { Dish } from '../types';
 
 const SUGGESTED_PROMPTS = [
+  'Plan a birthday party order for friends',
   'Find me something spicy.',
   'Vegetarian dinner without peanuts',
   'Suggest something under ₹300.',
-  'Jain-friendly meals in Bengaluru',
 ];
 
 export function GenieAIPage() {
@@ -21,12 +22,19 @@ export function GenieAIPage() {
     sendChatMessage,
     resetChat,
     addToCart,
+    addDishForRecipient,
+    groupOrder,
     profile,
     dishes,
     location,
   } = useAppState();
   const [input, setInput] = useState('');
+  const [showGroupPanel, setShowGroupPanel] = useState(Boolean(groupOrder));
   const endRef = useRef<HTMLDivElement>(null);
+  const activeRecipient =
+    groupOrder?.recipients.find((r) => r.id === groupOrder.activeRecipientId) ??
+    groupOrder?.recipients[0] ??
+    null;
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -56,15 +64,35 @@ export function GenieAIPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={resetChat}
-          className="inline-flex shrink-0 items-center gap-2 self-start rounded-full border border-cream-border bg-white px-4 py-2 text-xs font-semibold text-charcoal-soft shadow-sm transition hover:border-orange-brand/40 hover:text-charcoal sm:self-auto"
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-          New chat
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setShowGroupPanel((v) => !v)}
+            className={`inline-flex shrink-0 items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold shadow-sm transition ${
+              showGroupPanel || groupOrder
+                ? 'bg-forest text-cream hover:bg-forest-light'
+                : 'border border-orange-brand/40 bg-orange-soft text-orange-brand hover:bg-orange-brand hover:text-white'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            {groupOrder
+              ? `Group Order (${groupOrder.recipients.length})`
+              : 'Group Order'}
+          </button>
+          <button
+            type="button"
+            onClick={resetChat}
+            className="inline-flex shrink-0 items-center gap-2 rounded-full border border-cream-border bg-white px-4 py-2 text-xs font-semibold text-charcoal-soft shadow-sm transition hover:border-orange-brand/40 hover:text-charcoal"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            New chat
+          </button>
+        </div>
       </div>
+
+      {showGroupPanel && (
+        <GroupOrderPanel onClose={() => setShowGroupPanel(false)} />
+      )}
 
       {/* Mode Notice */}
       <div className="rounded-2xl border border-gold/40 bg-gold-soft/45 px-4 py-3 text-xs leading-relaxed text-charcoal-soft">
@@ -265,9 +293,17 @@ export function GenieAIPage() {
                           </div>
                           <button
                             type="button"
-                            onClick={() => void addToCart(dish)}
+                            onClick={() =>
+                              activeRecipient
+                                ? void addDishForRecipient(dish, activeRecipient.id)
+                                : void addToCart(dish)
+                            }
                             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-orange-brand text-white transition hover:bg-orange-hover"
-                            aria-label={`Add ${dish.name} to cart`}
+                            aria-label={
+                              activeRecipient
+                                ? `Add ${dish.name} for ${activeRecipient.name}`
+                                : `Add ${dish.name} to cart`
+                            }
                           >
                             <Plus className="h-4 w-4" />
                           </button>

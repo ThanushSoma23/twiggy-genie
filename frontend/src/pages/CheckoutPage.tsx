@@ -27,7 +27,9 @@ export function CheckoutPage() {
     isLoadingCatalog,
     getRestaurantById,
     deliveryDestinations,
+    groupOrder,
     updateDeliveryDestinationAddress,
+    updateGroupRecipient,
     cart,
     cartRestaurantName,
     subtotal,
@@ -37,11 +39,12 @@ export function CheckoutPage() {
     profile,
     placeDemoOrder,
     previewOrder,
-    confirmOrder,
+    confirmOrderAll,
   } = useAppState();
   const [address, setAddress] = useState(profile.defaultAddress);
   const [paymentMethod, setPaymentMethod] = useState(PAYMENT_OPTIONS[0].id);
-  const [placedOrder, setPlacedOrder] = useState<DemoOrder | null>(null);
+  const [placedOrders, setPlacedOrders] = useState<DemoOrder[] | null>(null);
+  const placedOrder = placedOrders?.[0] ?? null;
   const [highValueAck, setHighValueAck] = useState(false);
 
   const [preview, setPreview] = useState<BackendOrderPreviewResponse | null>(null);
@@ -81,33 +84,68 @@ export function CheckoutPage() {
           {isBackendConnected ? 'Order confirmed' : 'Demo order confirmed'}
         </p>
         <h1 className="mt-2 font-serif text-3xl font-bold text-charcoal">
-          Your feast is on the way!
+          {placedOrders && placedOrders.length > 1
+            ? `All ${placedOrders.length} destination orders confirmed!`
+            : 'Your feast is on the way!'}
         </h1>
         <p className="mt-2 text-sm text-charcoal-soft">
-          Order <strong className="text-charcoal">{placedOrder.orderNumber}</strong> from{' '}
-          {placedOrder.restaurantName}{' '}
-          {isBackendConnected
-            ? 'has been saved to your Twiggy Genie order history.'
-            : 'has been recorded in local demo history. No real payment was processed.'}
+          {placedOrders && placedOrders.length > 1 ? (
+            <>
+              Group reference{' '}
+              <strong className="font-mono text-xs text-charcoal">
+                {placedOrder.checkoutGroupId || placedOrder.groupOrderId || placedOrder.orderNumber}
+              </strong>{' '}
+              has been saved to your order history (demo checkout — no real payment was processed).
+            </>
+          ) : (
+            <>
+              Order <strong className="text-charcoal">{placedOrder.orderNumber}</strong> from{' '}
+              {placedOrder.restaurantName}{' '}
+              {isBackendConnected
+                ? 'has been saved to your Twiggy Genie order history (demo checkout — no real payment).'
+                : 'has been recorded in local demo history. No real payment was processed.'}
+            </>
+          )}
         </p>
-        <div className="mt-6 rounded-2xl border border-cream-border bg-cream p-4 text-left text-sm">
-          <div className="flex justify-between">
-            <span className="text-charcoal-soft">
-              Estimated arrival{placedOrder.etaIsProvisional ? ' (provisional)' : ' (demo)'}
-            </span>
-            <span className="font-semibold text-charcoal">~{placedOrder.etaMinutes} mins</span>
+        {placedOrders && placedOrders.length > 1 ? (
+          <div className="mt-6 space-y-2.5 text-left">
+            {placedOrders.map((ord) => (
+              <div
+                key={ord.id}
+                className="rounded-2xl border border-cream-border bg-cream p-3.5 text-xs"
+              >
+                <div className="flex items-center justify-between font-semibold text-charcoal">
+                  <span>
+                    {ord.recipientName ? `${ord.recipientName} (${ord.recipientCity || ''})` : ord.restaurantName}
+                  </span>
+                  <span>{formatINR(ord.totalAmount)}</span>
+                </div>
+                <p className="mt-0.5 text-charcoal-muted">
+                  Order {ord.orderNumber} · {ord.restaurantName} · {ord.deliveryAddress}
+                </p>
+              </div>
+            ))}
           </div>
-          <div className="mt-2 flex justify-between">
-            <span className="text-charcoal-soft">Total amount</span>
-            <span className="font-serif text-base font-bold text-charcoal">
-              {formatINR(placedOrder.totalAmount)}
-            </span>
+        ) : (
+          <div className="mt-6 rounded-2xl border border-cream-border bg-cream p-4 text-left text-sm">
+            <div className="flex justify-between">
+              <span className="text-charcoal-soft">
+                Estimated arrival{placedOrder.etaIsProvisional ? ' (provisional)' : ' (demo)'}
+              </span>
+              <span className="font-semibold text-charcoal">~{placedOrder.etaMinutes} mins</span>
+            </div>
+            <div className="mt-2 flex justify-between">
+              <span className="text-charcoal-soft">Total amount</span>
+              <span className="font-serif text-base font-bold text-charcoal">
+                {formatINR(placedOrder.totalAmount)}
+              </span>
+            </div>
+            <div className="mt-2 flex justify-between gap-4">
+              <span className="text-charcoal-soft">Delivering to</span>
+              <span className="text-right font-medium text-charcoal">{placedOrder.deliveryAddress}</span>
+            </div>
           </div>
-          <div className="mt-2 flex justify-between gap-4">
-            <span className="text-charcoal-soft">Delivering to</span>
-            <span className="text-right font-medium text-charcoal">{placedOrder.deliveryAddress}</span>
-          </div>
-        </div>
+        )}
         <div className="mt-7 flex flex-wrap justify-center gap-3">
           <Link
             to="/orders"
@@ -141,16 +179,51 @@ export function CheckoutPage() {
     );
   }
 
+  const activeDestIds = Array.from(
+    new Set(cart.map((i) => i.destinationId || deliveryDestinations[0]?.id || 'dest-primary')),
+  );
+  const isGroupCheckout = Boolean(
+    activeDestIds.length > 1 || (groupOrder && groupOrder.recipients.length > 0),
+  );
+  const destinationEntries = activeDestIds.map((destId) => {
+    const dest = deliveryDestinations.find((d) => d.id === destId);
+    const rcp = groupOrder?.recipients.find((r) => r.id === destId);
+    const items = cart.filter(
+      (i) => (i.destinationId || deliveryDestinations[0]?.id || 'dest-primary') === destId,
+    );
+    const destAddress = (
+      rcp?.address ?? (dest?.isPrimary ? address : dest?.address ?? '')
+    ).trim();
+    return { destId, dest, rcp, items, destAddress };
+  });
+  const missingGroupAddress =
+    isGroupCheckout &&
+    destinationEntries.some((entry) => (entry.rcp || !entry.dest?.isPrimary) && entry.destAddress.length < 3);
+  const effectivePrimaryAddress =
+    address.trim() || destinationEntries.find((entry) => entry.destAddress.length >= 3)?.destAddress || '';
+
+  const resetPreview = () => {
+    if (preview) {
+      setPreview(null);
+      setConfirmIdempotencyKey('');
+      setHighValueAck(false);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const cleanedAddress = address.trim();
+    const cleanedAddress = effectivePrimaryAddress;
+    if (missingGroupAddress) {
+      setErrorMsg('Please enter a complete delivery address (at least 3 characters) for every recipient.');
+      return;
+    }
     if (!cleanedAddress) return;
     setErrorMsg(null);
 
     if (!isBackendConnected) {
       if (isHighValue && !highValueAck) return;
       const order = placeDemoOrder(cleanedAddress, paymentMethod);
-      if (order) setPlacedOrder(order);
+      if (order) setPlacedOrders([order]);
       return;
     }
 
@@ -176,14 +249,14 @@ export function CheckoutPage() {
         return;
       }
 
-      const confirmed = await confirmOrder({
+      const confirmedAll = await confirmOrderAll({
         orderId: preview.order.id,
         confirmationToken: preview.confirmation_token,
         idempotencyKey: confirmIdempotencyKey || `confirm-${crypto.randomUUID()}`,
         highValueConfirmed: isHighValue ? highValueAck : false,
         deliveryAddress: preview.order.delivery_address,
       });
-      setPlacedOrder(confirmed);
+      setPlacedOrders(confirmedAll);
     } catch (err) {
       if (err instanceof APIRequestError && err.code === 'high_value_confirmation_required') {
         setHighValueAck(false);
@@ -232,27 +305,25 @@ export function CheckoutPage() {
       <div className="grid gap-7 lg:grid-cols-[1fr_380px]">
         <div className="space-y-6">
           {/* Delivery address */}
-          <section className="rounded-3xl border border-cream-border bg-cream-card p-6 shadow-card">
-            <h2 className="mb-4 flex items-center gap-2 font-serif text-xl font-semibold text-charcoal">
-              <MapPin className="h-5 w-5 text-orange-brand" />
-              Delivery address
-            </h2>
-            <textarea
-              required
-              rows={3}
-              value={address}
-              onChange={(e) => {
-                setAddress(e.target.value);
-                if (preview) {
-                  setPreview(null);
-                  setConfirmIdempotencyKey('');
-                  setHighValueAck(false);
-                }
-              }}
-              placeholder="Enter street address, landmark, city..."
-              className="w-full rounded-2xl border border-cream-border bg-white p-4 text-sm text-charcoal placeholder:text-charcoal-muted focus:border-orange-brand/50 focus:outline-none focus:ring-2 focus:ring-orange-brand/15"
-            />
-          </section>
+          {!isGroupCheckout && (
+            <section className="rounded-3xl border border-cream-border bg-cream-card p-6 shadow-card">
+              <h2 className="mb-4 flex items-center gap-2 font-serif text-xl font-semibold text-charcoal">
+                <MapPin className="h-5 w-5 text-orange-brand" />
+                Delivery address
+              </h2>
+              <textarea
+                required
+                rows={3}
+                value={address}
+                onChange={(e) => {
+                  setAddress(e.target.value);
+                  resetPreview();
+                }}
+                placeholder="Enter street address, landmark, city..."
+                className="w-full rounded-2xl border border-cream-border bg-white p-4 text-sm text-charcoal placeholder:text-charcoal-muted focus:border-orange-brand/50 focus:outline-none focus:ring-2 focus:ring-orange-brand/15"
+              />
+            </section>
+          )}
 
           {/* Payment method visual demo */}
           <section className="rounded-3xl border border-cream-border bg-cream-card p-6 shadow-card">
@@ -299,61 +370,100 @@ export function CheckoutPage() {
           </section>
 
           {/* Delivery destinations */}
-          {(() => {
-            const activeDestIds = Array.from(
-              new Set(cart.map((i) => i.destinationId || deliveryDestinations[0]?.id || 'dest-primary')),
-            );
-            if (activeDestIds.length <= 1) return null;
-            return (
-              <section className="space-y-3 rounded-3xl border border-cream-border bg-cream-card p-6 shadow-card">
-                <h2 className="flex items-center gap-2 font-serif text-xl font-semibold text-charcoal">
-                  <MapPin className="h-5 w-5 text-orange-brand" />
-                  Combined checkout ({activeDestIds.length} destinations)
-                </h2>
-                <p className="text-xs text-charcoal-muted">
-                  Each destination receives its own address-linked order under one combined checkout.
-                </p>
-                {activeDestIds.map((destId, idx) => {
-                  const dest = deliveryDestinations.find((d) => d.id === destId);
-                  if (!dest) return null;
-                  const destItems = cart.filter(
-                    (i) => (i.destinationId || deliveryDestinations[0]?.id || 'dest-primary') === destId,
-                  );
-                  const destSub = destItems.reduce(
-                    (sum, i) => sum + i.dish.price * i.quantity,
-                    0,
-                  );
-                  return (
-                    <div
-                      key={destId}
-                      className="space-y-2 rounded-2xl border border-cream-border bg-white p-4"
-                    >
-                      <div className="flex items-center justify-between text-xs font-semibold text-charcoal">
-                        <span>
-                          Order Group {idx + 1}: {dest.label} ({dest.city})
-                        </span>
-                        <span>{formatINR(destSub)}</span>
-                      </div>
-                      <input
-                        type="text"
-                        value={dest.isPrimary ? address : dest.address}
-                        onChange={(e) => {
-                          if (dest.isPrimary) {
-                            setAddress(e.target.value);
-                          } else {
-                            updateDeliveryDestinationAddress(dest.id, e.target.value);
-                          }
-                          if (preview) setPreview(null);
-                        }}
-                        placeholder={`Full delivery address in ${dest.city}...`}
-                        className="w-full rounded-xl border border-cream-border px-3 py-2 text-xs text-charcoal focus:border-orange-brand/50 focus:outline-none"
-                      />
+          {isGroupCheckout && (
+            <section className="space-y-3 rounded-3xl border border-cream-border bg-cream-card p-6 shadow-card">
+              <h2 className="flex items-center gap-2 font-serif text-xl font-semibold text-charcoal">
+                <MapPin className="h-5 w-5 text-orange-brand" />
+                {groupOrder
+                  ? `${groupOrder.name} (${destinationEntries.length} destination${destinationEntries.length === 1 ? '' : 's'})`
+                  : `Combined checkout (${destinationEntries.length} destinations)`}
+              </h2>
+              <p className="text-xs text-charcoal-muted">
+                {groupOrder ? `${groupOrder.occasion} · ` : ''}Each destination receives its own
+                address-linked order under one combined checkout (demo only — no real payment).
+              </p>
+              {destinationEntries.map(({ destId, dest, rcp, items: destItems }, idx) => {
+                if (!dest && !rcp) return null;
+                const destSub = destItems.reduce(
+                  (sum, i) => sum + i.dish.price * i.quantity,
+                  0,
+                );
+                const destCity = rcp?.city || dest?.city || '';
+                const destLabel = rcp?.name || dest?.label || 'Destination';
+                const destPhone = rcp?.phone || dest?.recipientPhone || '';
+                const destInstructions = rcp?.instructions || dest?.deliveryInstructions || '';
+                const destAddr = rcp?.address ?? (dest?.isPrimary ? address : dest?.address ?? '');
+                const previewGroup = preview?.orders?.find((grp) => {
+                  const s = grp.order.safety_summary as Record<string, unknown> | null | undefined;
+                  return s?.recipient_id === destId || s?.destination_id === destId;
+                });
+                const destRests = Array.from(
+                  new Set(
+                    destItems
+                      .map((i) => getRestaurantById(i.dish.restaurantId)?.name || i.dish.restaurantName)
+                      .filter(Boolean),
+                  ),
+                ).join(', ');
+                return (
+                  <div
+                    key={destId}
+                    className="space-y-2 rounded-2xl border border-cream-border bg-white p-4"
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold text-charcoal">
+                      <span>
+                        Destination {idx + 1}: {destLabel} ({destCity})
+                      </span>
+                      <span>
+                        {previewGroup
+                          ? formatINR(Number(previewGroup.order.total_amount))
+                          : formatINR(destSub)}
+                      </span>
                     </div>
-                  );
-                })}
-              </section>
-            );
-          })()}
+                    {(destRests || destPhone || destInstructions) && (
+                      <p className="text-[11px] text-charcoal-muted">
+                        {[destRests, destPhone, destInstructions].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+                    <ul className="space-y-0.5 text-[11px] text-charcoal-muted">
+                      {destItems.map((di) => (
+                        <li key={di.dish.id}>
+                          {di.quantity} × {di.dish.name} — {formatINR(di.dish.price * di.quantity)}
+                        </li>
+                      ))}
+                    </ul>
+                    {previewGroup && (
+                      <p className="rounded-lg bg-cream/60 px-2.5 py-1.5 text-[11px] text-charcoal-soft">
+                        Subtotal {formatINR(Number(previewGroup.order.subtotal))} · Delivery{' '}
+                        {formatINR(Number(previewGroup.order.delivery_fee))} · Tax{' '}
+                        {formatINR(Number(previewGroup.order.tax))} · Destination total{' '}
+                        <strong className="text-charcoal">
+                          {formatINR(Number(previewGroup.order.total_amount))}
+                        </strong>
+                      </p>
+                    )}
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      value={destAddr}
+                      onChange={(e) => {
+                        if (rcp) {
+                          updateGroupRecipient(rcp.id, { address: e.target.value });
+                        } else if (dest?.isPrimary) {
+                          setAddress(e.target.value);
+                        } else if (dest) {
+                          updateDeliveryDestinationAddress(dest.id, e.target.value);
+                        }
+                        resetPreview();
+                      }}
+                      placeholder={`Full delivery address in ${destCity}...`}
+                      className="w-full rounded-xl border border-cream-border px-3 py-2 text-xs text-charcoal focus:border-orange-brand/50 focus:outline-none"
+                    />
+                  </div>
+                );
+              })}
+            </section>
+          )}
 
           {preview && (
             <section className="rounded-2xl border border-forest/25 bg-forest/5 p-4 text-xs text-charcoal-soft">
@@ -445,7 +555,8 @@ export function CheckoutPage() {
             type="submit"
             disabled={
               isSubmitting ||
-              !address.trim() ||
+              missingGroupAddress ||
+              !effectivePrimaryAddress ||
               ((!isBackendConnected || Boolean(preview)) && isHighValue && !highValueAck)
             }
             className="w-full rounded-full bg-orange-brand px-6 py-3.5 text-sm font-semibold text-white shadow-pill transition hover:bg-orange-hover disabled:cursor-not-allowed disabled:opacity-45"

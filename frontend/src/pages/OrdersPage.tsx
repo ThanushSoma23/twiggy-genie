@@ -39,6 +39,13 @@ function OrderCard({ order, onReorder }: { order: DemoOrder; onReorder: (o: Demo
               <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] ${status.className}`}>
                 {status.label}
               </span>
+              {(order.groupOrderName || order.checkoutGroupId) && (
+                <span className="rounded-full bg-forest/10 px-2.5 py-0.5 text-[10px] font-semibold text-forest">
+                  {order.groupOrderName
+                    ? `${order.groupOrderName}${order.recipientName ? ` · ${order.recipientName}` : ''}`
+                    : `Group #${order.checkoutGroupId?.slice(0, 6)}`}
+                </span>
+              )}
             </div>
             <h3 className="mt-1 font-serif text-xl font-semibold text-charcoal">
               {order.restaurantName}

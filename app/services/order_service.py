@@ -149,6 +149,9 @@ class OrderService:
         excluded_allergens: Sequence[str] | None = None,
         budget_limit: Decimal | None = None,
         destinations: Sequence[dict[str, Any]] | None = None,
+        group_order_id: str | None = None,
+        group_order_name: str | None = None,
+        group_occasion: str | None = None,
     ) -> OrderPreviewResult:
         """Revalidate the cart and create a `pending_confirmation` preview snapshot.
 
@@ -196,6 +199,7 @@ class OrderService:
                 float | None,
                 str,
                 list[CartLineSummary],
+                dict[str, str | None],
             ]
         ] = []
 
@@ -214,6 +218,19 @@ class OrderService:
                     )
                 d_id = str(dest.get("destination_id") or f"dest-{dest_idx + 1}").strip()
                 d_label = str(dest.get("label") or f"Destination {dest_idx + 1}").strip()
+                d_recipient_name = str(dest.get("recipient_name") or "").strip() or None
+                d_recipient_phone = str(dest.get("recipient_phone") or "").strip() or None
+                d_city = str(dest.get("city") or "").strip() or None
+                d_instructions = str(dest.get("delivery_instructions") or "").strip() or None
+                dest_meta: dict[str, str | None] = {
+                    "recipient_name": d_recipient_name,
+                    "recipient_phone": d_recipient_phone,
+                    "recipient_city": d_city,
+                    "delivery_instructions": d_instructions,
+                }
+                centroid: tuple[float, float] | None = None
+                if d_lat is None and d_lng is None and d_city:
+                    centroid = self.restaurant_repo.get_city_centroid(d_city)
                 dish_ids = [
                     str(did).strip()
                     for did in (dest.get("dish_ids") or [])
@@ -248,9 +265,29 @@ class OrderService:
                                 f"Restaurant '{rest_obj.name}' ({dist_km:.1f} km away) is outside "
                                 f"the 10 km delivery radius for '{d_label}'."
                             )
+                    elif d_city:
+                        if rest_obj.city.strip().lower() != d_city.lower():
+                            raise ValidationError(
+                                f"Restaurant '{rest_obj.name}' ({rest_obj.city}) does not match "
+                                f"the delivery city ({d_city}) for '{d_label}'."
+                            )
+                        if centroid is not None:
+                            dist_km = haversine_km(
+                                centroid[0],
+                                centroid[1],
+                                rest_obj.lat,
+                                rest_obj.lng,
+                            )
+                            if dist_km > 10.0:
+                                raise ValidationError(
+                                    f"Restaurant '{rest_obj.name}' ({dist_km:.1f} km away) is "
+                                    f"outside the 10 km delivery radius for '{d_label}'."
+                                )
                     by_rest.setdefault(line.restaurant_id, []).append(line)
                 for rid in sorted(by_rest.keys()):
-                    grouped_specs.append((d_id, d_label, d_addr, d_lat, d_lng, rid, by_rest[rid]))
+                    grouped_specs.append(
+                        (d_id, d_label, d_addr, d_lat, d_lng, rid, by_rest[rid], dest_meta)
+                    )
 
             unassigned = set(line_by_dish_id.keys()) - seen_dishes
             if unassigned:
@@ -272,6 +309,7 @@ class OrderService:
                         delivery_lng,
                         rid,
                         lines_by_rest[rid],
+                        {},
                     )
                 )
 
@@ -298,6 +336,7 @@ class OrderService:
             dest_lng,
             rid,
             group_lines,
+            dest_meta,
         ) in enumerate(grouped_specs):
             restaurant = rest_by_id[rid]
             group_subtotal = _money(
@@ -353,6 +392,14 @@ class OrderService:
                     "checkout_group_size": len(grouped_specs),
                     "destination_id": dest_id,
                     "destination_label": dest_label,
+                    "group_order_id": group_order_id.strip() if group_order_id else None,
+                    "group_order_name": group_order_name.strip() if group_order_name else None,
+                    "group_occasion": group_occasion.strip() if group_occasion else None,
+                    "recipient_id": dest_id,
+                    "recipient_name": dest_meta.get("recipient_name"),
+                    "recipient_phone": dest_meta.get("recipient_phone"),
+                    "recipient_city": dest_meta.get("recipient_city"),
+                    "delivery_instructions": dest_meta.get("delivery_instructions"),
                     "combined_total_amount": str(combined_total),
                     "eta_provider": eta.provider_name,
                     "eta_label": eta.estimate_label,

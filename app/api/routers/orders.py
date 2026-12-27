@@ -77,6 +77,9 @@ def preview_order(
         destinations=(
             [d.model_dump() for d in payload.destinations] if payload.destinations else None
         ),
+        group_order_id=payload.group_order_id,
+        group_order_name=payload.group_order_name,
+        group_occasion=payload.group_occasion,
     )
     session.commit()
     return OrderPreviewResponse(

@@ -121,6 +121,16 @@ _TOPIC_SWITCH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GROUP_ORDER_RE = re.compile(
+    r"\b(?:group\s+(?:celebration\s+)?order|"
+    r"birthday\s+party\s+order|"
+    r"(?:order|send)\s+food\s+(?:for|to)\s+(?:my\s+)?(?:friends|family)|"
+    r"different\s+cities|multiple\s+cities|"
+    r"hosting\s+a\s+(?:birthday\s+)?party|"
+    r"celebration\s+order)\b",
+    re.IGNORECASE,
+)
+
 _CHEAPER_RE = re.compile(
     r"\b(?:cheaper|less expensive|more affordable|lower budget|lower price|budget[\s-]?friendly)\b",
     re.IGNORECASE,
@@ -349,6 +359,7 @@ class ExtractedConstraints:
     meant_something_else: bool = False
     requested_category: str | None = None
     is_spice_modifier: bool = False
+    wants_group_order: bool = False
 
 
 def extract_constraints_from_text(message: str) -> ExtractedConstraints:
@@ -645,4 +656,5 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         meant_something_else=meant_something_else,
         requested_category=requested_category,
         is_spice_modifier=is_spice_modifier,
+        wants_group_order=bool(_GROUP_ORDER_RE.search(lowered)),
     )

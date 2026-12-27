@@ -36,7 +36,10 @@ import {
   ChatMessage,
   DeliveryDestination,
   DemoOrder,
+  DietType,
   Dish,
+  GroupOrderDraft,
+  GroupRecipient,
   Restaurant,
   UserProfile,
 } from '../types';
@@ -69,6 +72,7 @@ const STORAGE_KEYS = {
   location: 'twiggy_genie_demo_location_v1',
   destinations: 'twiggy_genie_destinations_v1',
   cartDestinations: 'twiggy_genie_cart_destinations_v1',
+  groupOrder: 'twiggy_genie_group_order_v1',
   chat: 'twiggy_genie_demo_chat_v1',
   chatConversationId: 'twiggy_genie_chat_conversation_id_v1',
 };
@@ -263,6 +267,24 @@ interface AppContextValue {
   }) => DeliveryDestination;
   updateDeliveryDestinationAddress: (id: string, address: string) => void;
   assignCartItemDestination: (dishId: string, destinationId: string) => void;
+  groupOrder: GroupOrderDraft | null;
+  startGroupOrder: (name: string, occasion: string) => GroupOrderDraft;
+  updateGroupMeta: (name: string, occasion: string) => void;
+  addGroupRecipient: (input: {
+    name: string;
+    phone?: string;
+    city: string;
+    address: string;
+    instructions?: string;
+    lat?: number | null;
+    lng?: number | null;
+    dietType?: DietType | null;
+  }) => GroupRecipient;
+  updateGroupRecipient: (id: string, updates: Partial<Omit<GroupRecipient, 'id'>>) => void;
+  removeGroupRecipient: (id: string) => void;
+  selectGroupRecipient: (id: string) => void;
+  clearGroupOrder: () => void;
+  addDishForRecipient: (dish: Dish, recipientId: string, quantity?: number) => Promise<void>;
   userGpsCoords: { lat: number; lng: number } | null;
   gpsStatus: 'idle' | 'granted' | 'denied' | 'unavailable';
   requestGpsLocation: () => void;
@@ -301,6 +323,7 @@ interface AppContextValue {
   placeDemoOrder: (deliveryAddress: string, paymentMethod: string) => DemoOrder | null;
   previewOrder: (deliveryAddress: string) => Promise<BackendOrderPreviewResponse>;
   confirmOrder: (params: ConfirmOrderParams) => Promise<DemoOrder>;
+  confirmOrderAll: (params: ConfirmOrderParams) => Promise<DemoOrder[]>;
   reorder: (order: DemoOrder) => Promise<boolean>;
   chatMessages: ChatMessage[];
   chatExploreMode: 'veg' | 'nonveg';
@@ -334,6 +357,17 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [activeDestinationId, setActiveDestinationId] = useState<string>('dest-primary');
   const [cartItemDestinations, setCartItemDestinations] = useState<Record<string, string>>(() =>
     loadFromStorage<Record<string, string>>(STORAGE_KEYS.cartDestinations, {}),
+  );
+  const cartItemDestinationsRef = useRef<Record<string, string>>(cartItemDestinations);
+  const activeDestinationIdRef = useRef<string>(activeDestinationId);
+  useEffect(() => {
+    cartItemDestinationsRef.current = cartItemDestinations;
+  }, [cartItemDestinations]);
+  useEffect(() => {
+    activeDestinationIdRef.current = activeDestinationId;
+  }, [activeDestinationId]);
+  const [groupOrder, setGroupOrder] = useState<GroupOrderDraft | null>(() =>
+    loadFromStorage<GroupOrderDraft | null>(STORAGE_KEYS.groupOrder, null),
   );
   const [userGpsCoords, setUserGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'granted' | 'denied' | 'unavailable'>('idle');
@@ -427,6 +461,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     () => saveToStorage(STORAGE_KEYS.cartDestinations, cartItemDestinations),
     [cartItemDestinations],
   );
+  useEffect(() => saveToStorage(STORAGE_KEYS.groupOrder, groupOrder), [groupOrder]);
   useEffect(() => {
     if (!IS_BACKEND_CONFIGURED) saveToStorage(STORAGE_KEYS.cart, cart);
   }, [cart]);
@@ -530,7 +565,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         mapBackendCartItems(summary, dishesByIdRef.current, restaurantsByIdRef.current).map(
           (item) => ({
             ...item,
-            destinationId: cartItemDestinations[item.dish.id] || activeDestinationId || 'dest-primary',
+            destinationId:
+              cartItemDestinationsRef.current[item.dish.id] ||
+              activeDestinationIdRef.current ||
+              'dest-primary',
           }),
         ),
       );
@@ -940,6 +978,166 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const startGroupOrder = useCallback(
+    (name: string, occasion: string): GroupOrderDraft => {
+      const draft: GroupOrderDraft = {
+        id: `grp-${Date.now().toString(36)}`,
+        name: name.trim(),
+        occasion: occasion.trim() || 'Celebration',
+        activeRecipientId: null,
+        recipients: [],
+        status: 'draft',
+      };
+      setGroupOrder(draft);
+      showToast(`Created group order: ${draft.name}.`);
+      return draft;
+    },
+    [showToast],
+  );
+
+  const updateGroupMeta = useCallback((name: string, occasion: string) => {
+    setGroupOrder((prev) =>
+      prev ? { ...prev, name: name.trim() || prev.name, occasion: occasion.trim() || prev.occasion } : prev,
+    );
+  }, []);
+
+  const addGroupRecipient = useCallback(
+    (input: {
+      name: string;
+      phone?: string;
+      city: string;
+      address: string;
+      instructions?: string;
+      lat?: number | null;
+      lng?: number | null;
+      dietType?: DietType | null;
+    }): GroupRecipient => {
+      const cleanedCity = normalizeCityForBackend(input.city) || input.city.trim();
+      const recipient: GroupRecipient = {
+        id: `rcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: input.name.trim(),
+        phone: (input.phone ?? '').trim(),
+        city: cleanedCity,
+        address: input.address.trim(),
+        instructions: (input.instructions ?? '').trim(),
+        lat: input.lat ?? null,
+        lng: input.lng ?? null,
+        dietType: input.dietType ?? null,
+      };
+      const dest: DeliveryDestination = {
+        id: recipient.id,
+        label: `${recipient.name}`,
+        city: cleanedCity,
+        address: recipient.address,
+        lat: recipient.lat,
+        lng: recipient.lng,
+        isPrimary: false,
+        recipientName: recipient.name,
+        recipientPhone: recipient.phone,
+        deliveryInstructions: recipient.instructions,
+      };
+      setDeliveryDestinations((prev) => [...prev, dest]);
+      setActiveDestinationId(dest.id);
+      setLocationState(cleanedCity);
+      setGroupOrder((prev) =>
+        prev
+          ? {
+              ...prev,
+              activeRecipientId: recipient.id,
+              recipients: [...prev.recipients, recipient],
+            }
+          : prev,
+      );
+      showToast(`Added ${recipient.name} (${cleanedCity}).`, 'info');
+      return recipient;
+    },
+    [showToast],
+  );
+
+  const updateGroupRecipient = useCallback(
+    (id: string, updates: Partial<Omit<GroupRecipient, 'id'>>) => {
+      const cleanedCity = updates.city
+        ? normalizeCityForBackend(updates.city) || updates.city.trim()
+        : undefined;
+      setGroupOrder((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          recipients: prev.recipients.map((r) =>
+            r.id === id
+              ? {
+                  ...r,
+                  ...updates,
+                  ...(cleanedCity ? { city: cleanedCity } : {}),
+                }
+              : r,
+          ),
+        };
+      });
+      setDeliveryDestinations((prev) =>
+        prev.map((d) =>
+          d.id === id
+            ? {
+                ...d,
+                ...(updates.name ? { label: updates.name, recipientName: updates.name } : {}),
+                ...(updates.phone !== undefined ? { recipientPhone: updates.phone } : {}),
+                ...(cleanedCity ? { city: cleanedCity } : {}),
+                ...(updates.address !== undefined ? { address: updates.address } : {}),
+                ...(updates.instructions !== undefined
+                  ? { deliveryInstructions: updates.instructions }
+                  : {}),
+              }
+            : d,
+        ),
+      );
+      showToast('Recipient details updated.', 'info');
+    },
+    [showToast],
+  );
+
+  const removeGroupRecipient = useCallback(
+    (id: string) => {
+      setGroupOrder((prev) => {
+        if (!prev) return prev;
+        const remaining = prev.recipients.filter((r) => r.id !== id);
+        return {
+          ...prev,
+          recipients: remaining,
+          activeRecipientId:
+            prev.activeRecipientId === id ? (remaining[0]?.id ?? null) : prev.activeRecipientId,
+        };
+      });
+      setDeliveryDestinations((prev) => prev.filter((d) => d.id !== id));
+      setCartItemDestinations((prev) => {
+        const next = { ...prev };
+        for (const [did, rid] of Object.entries(next)) {
+          if (rid === id) delete next[did];
+        }
+        return next;
+      });
+      showToast('Recipient removed.', 'info');
+    },
+    [showToast],
+  );
+
+  const selectGroupRecipient = useCallback(
+    (id: string) => {
+      const target = groupOrder?.recipients.find((r) => r.id === id);
+      if (!target) return;
+      setGroupOrder((prev) => (prev ? { ...prev, activeRecipientId: target.id } : prev));
+      setActiveDestinationId(target.id);
+      activeDestinationIdRef.current = target.id;
+      setLocationState(target.city);
+      showToast(`Now ordering for ${target.name} (${target.city}).`, 'info');
+    },
+    [groupOrder, showToast],
+  );
+
+  const clearGroupOrder = useCallback(() => {
+    setGroupOrder(null);
+    showToast('Group order closed. Individual cart items remain intact.', 'info');
+  }, [showToast]);
+
   const requestGpsLocation = useCallback(() => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       setGpsStatus('unavailable');
@@ -1010,6 +1208,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           showToast(`${restaurant.name} is currently closed.`, 'warning');
           return;
         }
+        const targetDestId = activeDestinationId || 'dest-primary';
+        setCartItemDestinations((prev) =>
+          prev[dish.id] ? prev : { ...prev, [dish.id]: targetDestId },
+        );
         setCart((prev) => {
           const existing = prev.find((item) => item.dish.id === dish.id);
           if (existing) {
@@ -1021,7 +1223,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             );
           }
           showToast(`Added ${dish.name} to cart.`);
-          return [...prev, { dish, quantity }];
+          return [...prev, { dish, quantity, destinationId: targetDestId }];
         });
         return;
       }
@@ -1047,6 +1249,48 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [applyCartSummary, requireAuthForAction, showToast],
+  );
+
+  const addDishForRecipient = useCallback(
+    async (dish: Dish, recipientId: string, quantity = 1) => {
+      cartItemDestinationsRef.current = {
+        ...cartItemDestinationsRef.current,
+        [dish.id]: recipientId,
+      };
+      activeDestinationIdRef.current = recipientId;
+      setCartItemDestinations((prev) => ({ ...prev, [dish.id]: recipientId }));
+      setActiveDestinationId(recipientId);
+      if (!IS_BACKEND_CONFIGURED) {
+        setCart((prev) => {
+          const existing = prev.find((item) => item.dish.id === dish.id);
+          if (existing) {
+            return prev.map((item) =>
+              item.dish.id === dish.id
+                ? { ...item, quantity: Math.min(50, item.quantity + quantity), destinationId: recipientId }
+                : item,
+            );
+          }
+          return [...prev, { dish, quantity, destinationId: recipientId }];
+        });
+        showToast(`Added ${dish.name} for recipient.`);
+        return;
+      }
+      if (!requireAuthForAction()) return;
+      dishesByIdRef.current.set(dish.id, dish);
+      setIsCartBusy(true);
+      try {
+        const summary = await twiggyApi.addCartItem({ dish_id: dish.id, quantity });
+        await applyCartSummary(summary);
+        assignCartItemDestination(dish.id, recipientId);
+        const rcp = groupOrder?.recipients.find((r) => r.id === recipientId);
+        showToast(`Added ${dish.name}${rcp ? ` for ${rcp.name}` : ''}.`);
+      } catch (err) {
+        showToast(getErrorMessage(err, `Could not add ${dish.name}.`), 'warning');
+      } finally {
+        setIsCartBusy(false);
+      }
+    },
+    [applyCartSummary, assignCartItemDestination, groupOrder, requireAuthForAction, showToast],
   );
 
   const removeFromCart = useCallback(
@@ -1235,36 +1479,79 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const destIds = new Set(
         cart.map((item) => item.destinationId || cartItemDestinations[item.dish.id] || 'dest-primary'),
       );
-      const isMultiDest = destIds.size > 1;
-      const destPayload = isMultiDest
+      const isGroupOrMultiDest = destIds.size > 1 || Boolean(groupOrder && groupOrder.recipients.length > 0);
+      const destPayload = isGroupOrMultiDest
         ? Array.from(destIds).map((did) => {
+            const rcp = groupOrder?.recipients.find((r) => r.id === did);
             const dest = deliveryDestinations.find((d) => d.id === did);
             const items = cart.filter(
               (item) =>
                 (item.destinationId || cartItemDestinations[item.dish.id] || 'dest-primary') === did,
             );
             const resolvedAddr =
+              rcp?.address?.trim() ||
               dest?.address?.trim() ||
               (dest?.isPrimary ? deliveryAddress : '') ||
-              `${dest?.city || location} delivery address`;
+              `${rcp?.city || dest?.city || location} delivery address`;
             return {
               destination_id: did,
-              label: dest?.label || dest?.city || 'Destination',
+              label: rcp ? `${rcp.name} (${rcp.city})` : dest?.label || dest?.city || 'Destination',
+              recipient_name: rcp?.name ?? dest?.recipientName ?? null,
+              recipient_phone: rcp?.phone ?? dest?.recipientPhone ?? null,
+              city: rcp?.city ?? dest?.city ?? null,
+              delivery_instructions: rcp?.instructions ?? dest?.deliveryInstructions ?? null,
               delivery_address: resolvedAddr,
-              delivery_lat: dest?.lat ?? null,
-              delivery_lng: dest?.lng ?? null,
+              delivery_lat: rcp?.lat ?? dest?.lat ?? null,
+              delivery_lng: rcp?.lng ?? dest?.lng ?? null,
               dish_ids: items.map((i) => i.dish.id),
             };
           })
         : undefined;
       const preview = await twiggyApi.previewOrder({
         delivery_address: deliveryAddress,
+        group_order_id: groupOrder?.id ?? null,
+        group_order_name: groupOrder?.name ?? null,
+        group_occasion: groupOrder?.occasion ?? null,
         destinations: destPayload,
       });
       if (preview.safety_disclaimer) setSafetyDisclaimer(preview.safety_disclaimer);
       return preview;
     },
-    [cart, cartItemDestinations, deliveryDestinations, location],
+    [cart, cartItemDestinations, deliveryDestinations, groupOrder, location],
+  );
+
+  const confirmOrderAll = useCallback(
+    async (params: ConfirmOrderParams): Promise<DemoOrder[]> => {
+      const response = await twiggyApi.confirmOrder(
+        {
+          order_id: params.orderId,
+          confirmation_token: params.confirmationToken,
+          user_confirmed: true,
+          high_value_confirmed: params.highValueConfirmed,
+          delivery_address: params.deliveryAddress ?? null,
+        },
+        params.idempotencyKey,
+      );
+      const allOrders = (response.orders && response.orders.length > 0
+        ? response.orders
+        : [response.order]
+      ).map((o) => mapBackendOrder(o, restaurantsByIdRef.current));
+      const allIds = new Set(allOrders.map((o) => o.id));
+      setOrders((prev) => [...allOrders, ...prev.filter((o) => !allIds.has(o.id))]);
+      if (groupOrder) {
+        setGroupOrder(null);
+      }
+      await refreshCart();
+      const label =
+        allOrders.length > 1
+          ? `${allOrders.length} destination orders confirmed!`
+          : response.replayed
+            ? `Order ${allOrders[0].orderNumber} already confirmed.`
+            : `Order ${allOrders[0].orderNumber} confirmed!`;
+      showToast(label);
+      return allOrders;
+    },
+    [groupOrder, refreshCart, showToast],
   );
 
   const confirmOrder = useCallback(
@@ -1383,14 +1670,27 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           : useGps
             ? userGpsCoords!.lng
             : null;
+        const activeRcp = groupOrder?.recipients.find(
+          (r) => r.id === groupOrder.activeRecipientId,
+        );
         const response = await twiggyApi.chat({
           message: cleaned,
           conversation_id: conversationId,
-          city: selectedCity,
-          delivery_address: activeDestination?.address?.trim() || profile.defaultAddress.trim() || null,
+          city: activeRcp?.city || selectedCity,
+          delivery_address:
+            activeRcp?.address?.trim() ||
+            activeDestination?.address?.trim() ||
+            profile.defaultAddress.trim() ||
+            null,
           delivery_lat: deliveryLat,
           delivery_lng: deliveryLng,
           explore_mode: chatExploreMode,
+          group_order_id: groupOrder?.id ?? null,
+          group_order_name: groupOrder?.name ?? null,
+          group_occasion: groupOrder?.occasion ?? null,
+          active_recipient_id: activeRcp?.id ?? null,
+          active_recipient_name: activeRcp?.name ?? null,
+          active_recipient_city: activeRcp?.city ?? null,
         });
         setConversationId(response.conversation_id);
         if (response.explore_mode === 'veg' || response.explore_mode === 'nonveg') {
@@ -1443,6 +1743,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       chatExploreMode,
       conversationId,
       gpsStatus,
+      groupOrder,
       location,
       profile,
       requireAuthForAction,
@@ -1488,6 +1789,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       addDeliveryDestination,
       updateDeliveryDestinationAddress,
       assignCartItemDestination,
+      groupOrder,
+      startGroupOrder,
+      updateGroupMeta,
+      addGroupRecipient,
+      updateGroupRecipient,
+      removeGroupRecipient,
+      selectGroupRecipient,
+      clearGroupOrder,
+      addDishForRecipient,
       userGpsCoords,
       gpsStatus,
       requestGpsLocation,
@@ -1526,6 +1836,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       placeDemoOrder,
       previewOrder,
       confirmOrder,
+      confirmOrderAll,
       reorder,
       chatMessages,
       chatExploreMode,
@@ -1542,8 +1853,18 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       activeDestinationId,
       addDeliveryDestination,
       addToCart,
+      addDishForRecipient,
+      addGroupRecipient,
       anonymousAuthDisabled,
       assignCartItemDestination,
+      clearGroupOrder,
+      confirmOrderAll,
+      groupOrder,
+      removeGroupRecipient,
+      selectGroupRecipient,
+      startGroupOrder,
+      updateGroupMeta,
+      updateGroupRecipient,
       authModalMode,
       authModalOpen,
       authUser,

@@ -681,6 +681,50 @@ class TwiggyAgentOrchestrator:
                 excluded_allergens=canonicalize_allergens(list(ctx.default_excluded_allergens)),
             )
 
+        # 1B. Synchronize active Group Order & isolate per-recipient search contexts so
+        # one recipient's preferences, budget, or dish query never leak into another's.
+        if payload.group_order_id:
+            state.constraints.active_group_order_id = payload.group_order_id
+        if payload.group_order_name:
+            state.constraints.active_group_name = payload.group_order_name
+        if payload.group_occasion:
+            state.constraints.active_group_occasion = payload.group_occasion
+        incoming_rcp_id = (payload.active_recipient_id or "").strip() or None
+        if incoming_rcp_id and incoming_rcp_id != state.constraints.active_recipient_id:
+            prev_rcp_id = state.constraints.active_recipient_id
+            if prev_rcp_id:
+                state.constraints.recipient_contexts[prev_rcp_id] = {
+                    "city": state.constraints.city,
+                    "last_search_query": state.constraints.last_search_query,
+                    "last_requested_category": state.constraints.last_requested_category,
+                    "cuisine": state.constraints.cuisine,
+                    "food_mood": state.constraints.food_mood,
+                    "budget": state.constraints.budget,
+                    "min_spice_level": state.constraints.min_spice_level,
+                    "max_spice_level": state.constraints.max_spice_level,
+                }
+            reset_search_context(state.constraints)
+            saved_rcp = state.constraints.recipient_contexts.get(incoming_rcp_id)
+            if saved_rcp:
+                state.constraints.city = saved_rcp.get("city") or state.constraints.city
+                state.constraints.last_search_query = saved_rcp.get("last_search_query")
+                state.constraints.last_requested_category = saved_rcp.get("last_requested_category")
+                state.constraints.cuisine = saved_rcp.get("cuisine")
+                state.constraints.food_mood = saved_rcp.get("food_mood")
+                state.constraints.budget = saved_rcp.get("budget")
+                state.constraints.min_spice_level = saved_rcp.get("min_spice_level")
+                state.constraints.max_spice_level = saved_rcp.get("max_spice_level")
+            state.constraints.active_recipient_id = incoming_rcp_id
+            state.constraints.active_recipient_name = (
+                payload.active_recipient_name.strip()
+                if payload.active_recipient_name
+                else state.constraints.active_recipient_name
+            )
+            if payload.active_recipient_city and payload.active_recipient_city.strip():
+                state.constraints.city = payload.active_recipient_city.strip()
+                state.constraints.delivery_lat = None
+                state.constraints.delivery_lng = None
+
         # 2. Deterministically extract user-level signals (city, diet, mood, ordinals, etc.).
         extracted = extract_constraints_from_text(payload.message)
         tool_trace: list[str] = []
@@ -875,6 +919,57 @@ class TwiggyAgentOrchestrator:
                     agent_ready=has_provider,
                     assistant_message=msg,
                     recommendations=recs,
+                    clarifying_questions=qs,
+                    safety_notes=self._append_active_constraint_notes(
+                        safety_notes, state.constraints
+                    ),
+                    cart=cart_summary,
+                    order_preview=None,
+                    requires_confirmation=state.constraints.awaiting_confirmation,
+                    tool_trace=tool_trace,
+                    constraints=state.constraints,
+                )
+
+            # 3E. Warm conversational kickoff for natural Group Celebration Order requests
+            # when no specific dish or category was asked in the same message.
+            if (
+                extracted.wants_group_order
+                and not extracted.search_query
+                and not extracted.requested_category
+                and not extracted.explicit_confirm
+            ):
+                rcp_name = state.constraints.active_recipient_name
+                msg = (
+                    "That sounds wonderful! Let's plan food for everyone in your group order. "
+                    + (
+                        f"We're currently picking for {rcp_name} — what would they enjoy?"
+                        if rcp_name
+                        else (
+                            "Open the Group Order panel above to add each friend or family "
+                            "member's name, city, and address, or tell me who should get the "
+                            "first order!"
+                        )
+                    )
+                )
+                qs = [
+                    "Add my first recipient in Hyderabad",
+                    "Plan a birthday party order",
+                    "Order vegetarian options for everyone",
+                ]
+                state.add_message("user", payload.message)
+                state.add_message("assistant", msg)
+                state.constraints.last_pending_questions = qs
+                ctx.default_diet_type = state.constraints.diet_type
+                ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+                cart_summary = self._fetch_cart_summary(tool_trace)
+                has_provider = bool(self.provider and self.provider.is_available())
+                return self._build_response(
+                    conversation_id=conversation_id,
+                    session_id=session_id,
+                    mode="agent" if has_provider else "deterministic_fallback",
+                    agent_ready=has_provider,
+                    assistant_message=msg,
+                    recommendations=[],
                     clarifying_questions=qs,
                     safety_notes=self._append_active_constraint_notes(
                         safety_notes, state.constraints

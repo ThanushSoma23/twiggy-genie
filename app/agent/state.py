@@ -131,6 +131,13 @@ class ConversationConstraints:
     awaiting_high_value_confirmation: bool = False
     last_order_id: str | None = None
     last_order_status: str | None = None
+    # Group celebration order context (per-recipient search states kept isolated).
+    active_group_order_id: str | None = None
+    active_group_name: str | None = None
+    active_group_occasion: str | None = None
+    active_recipient_id: str | None = None
+    active_recipient_name: str | None = None
+    recipient_contexts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Return non-secret constraint snapshot suitable for API responses (no tokens!)."""
@@ -167,6 +174,11 @@ class ConversationConstraints:
             "awaiting_high_value_confirmation": self.awaiting_high_value_confirmation,
             "last_order_id": self.last_order_id,
             "last_order_status": self.last_order_status,
+            "active_group_order_id": self.active_group_order_id,
+            "active_group_name": self.active_group_name,
+            "active_group_occasion": self.active_group_occasion,
+            "active_recipient_id": self.active_recipient_id,
+            "active_recipient_name": self.active_recipient_name,
         }
 
     def to_llm_context_dict(self) -> dict[str, Any]:
@@ -354,6 +366,12 @@ def merge_constraints(
         awaiting_high_value_confirmation=existing.awaiting_high_value_confirmation,
         last_order_id=existing.last_order_id,
         last_order_status=existing.last_order_status,
+        active_group_order_id=existing.active_group_order_id,
+        active_group_name=existing.active_group_name,
+        active_group_occasion=existing.active_group_occasion,
+        active_recipient_id=existing.active_recipient_id,
+        active_recipient_name=existing.active_recipient_name,
+        recipient_contexts={k: dict(v) for k, v in existing.recipient_contexts.items()},
     )
 
 

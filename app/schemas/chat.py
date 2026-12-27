@@ -29,6 +29,12 @@ class ChatRequest(BaseModel):
     )
     excluded_allergens: list[str] = Field(default_factory=list)
     max_price: int | None = Field(default=None, gt=0)
+    group_order_id: str | None = Field(default=None, max_length=64)
+    group_order_name: str | None = Field(default=None, max_length=120)
+    group_occasion: str | None = Field(default=None, max_length=64)
+    active_recipient_id: str | None = Field(default=None, max_length=64)
+    active_recipient_name: str | None = Field(default=None, max_length=120)
+    active_recipient_city: str | None = Field(default=None, max_length=100)
 
 
 class ChatResponse(BaseModel):

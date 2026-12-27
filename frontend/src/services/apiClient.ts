@@ -534,6 +534,9 @@ export function mapBackendOrder(
 ): DemoOrder {
   const restaurant = restaurantsById.get(raw.restaurant_id);
   const restaurantCuisine = restaurant?.cuisine ?? 'South Indian';
+  const summary = (raw.safety_summary ?? {}) as Record<string, unknown>;
+  const asOptStr = (val: unknown): string | null =>
+    typeof val === 'string' && val.trim() ? val.trim() : null;
   return {
     id: raw.id,
     orderNumber: raw.order_number,
@@ -558,6 +561,15 @@ export function mapBackendOrder(
     etaMinutes: raw.eta_minutes ?? 30,
     etaIsProvisional: Boolean(raw.eta_is_provisional),
     createdAt: raw.confirmed_at || raw.created_at || new Date().toISOString(),
+    checkoutGroupId: asOptStr(summary.checkout_group_id),
+    groupOrderId: asOptStr(summary.group_order_id),
+    groupOrderName: asOptStr(summary.group_order_name),
+    groupOccasion: asOptStr(summary.group_occasion),
+    recipientId: asOptStr(summary.recipient_id) ?? asOptStr(summary.destination_id),
+    recipientName: asOptStr(summary.recipient_name),
+    recipientPhone: asOptStr(summary.recipient_phone),
+    recipientCity: asOptStr(summary.recipient_city),
+    deliveryInstructions: asOptStr(summary.delivery_instructions),
   };
 }
 
@@ -806,9 +818,16 @@ export const twiggyApi = {
     diet_type?: DietType | null;
     excluded_allergens?: string[];
     budget_limit?: number | null;
+    group_order_id?: string | null;
+    group_order_name?: string | null;
+    group_occasion?: string | null;
     destinations?: Array<{
       destination_id?: string | null;
       label?: string | null;
+      recipient_name?: string | null;
+      recipient_phone?: string | null;
+      city?: string | null;
+      delivery_instructions?: string | null;
       delivery_address: string;
       delivery_lat?: number | null;
       delivery_lng?: number | null;
@@ -862,10 +881,40 @@ export const twiggyApi = {
     explore_mode?: 'veg' | 'nonveg' | null;
     excluded_allergens?: string[];
     max_price?: number | null;
+    group_order_id?: string | null;
+    group_order_name?: string | null;
+    group_occasion?: string | null;
+    active_recipient_id?: string | null;
+    active_recipient_name?: string | null;
+    active_recipient_city?: string | null;
   }) =>
     request<BackendChatResponse>('/api/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
       requiresAuth: true,
     }),
+
+  createGroupOrder: (payload: {
+    name: string;
+    occasion: string;
+    recipients?: Array<{
+      name: string;
+      phone?: string;
+      city: string;
+      address: string;
+      instructions?: string;
+      diet_type?: DietType | null;
+    }>;
+  }) =>
+    request<Record<string, unknown>>('/api/group-orders', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      requiresAuth: true,
+    }),
+
+  listGroupOrders: () =>
+    request<{ drafts: Array<Record<string, unknown>>; confirmed_groups: Array<Record<string, unknown>> }>(
+      '/api/group-orders',
+      { requiresAuth: true },
+    ),
 };
