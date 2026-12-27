@@ -121,6 +121,8 @@ _NON_DISH_QUERY_TOKENS: frozenset[str] = frozenset(
         "hungry",
         "starving",
         "sweet",
+        "sweets",
+        "mithai",
         "dessert",
         "desserts",
         "comfort",
@@ -325,6 +327,7 @@ def _select_diverse_dishes(
     rejected_ids: set[str],
     rejected_keywords: Sequence[str],
     limit: int = 5,
+    allow_duplicate_base_names: bool = True,
 ) -> list[DishRead]:
     """Filter rejections and pick diverse recommendations (unique base names & kitchens)."""
     filtered: list[DishRead] = []
@@ -365,7 +368,11 @@ def _select_diverse_dishes(
         if len(selected) >= limit:
             return selected
 
-    # Pass 3: fill remaining slots with any safe non-rejected dishes.
+    # Pass 3: fill remaining slots only when explicitly allowed (e.g. single-dish search
+    # like "Gulab Jamun" showing multiple restaurants). For mood/category browsing, avoid
+    # repeating the same dish name across cards when at least one distinct pick exists.
+    if not allow_duplicate_base_names and selected:
+        return selected
     for dish in filtered:
         if dish.id in seen_ids:
             continue
@@ -515,6 +522,51 @@ class TwiggyAgentOrchestrator:
             if d.get("veg_type")
         }
         if veg_types == {"veg"}:
+            return "veg"
+        if veg_types == {"nonveg"}:
+            return "nonveg"
+        return None
+
+    def _infer_category_diet_from_db(
+        self,
+        constraints: ConversationConstraints,
+        category: str,
+    ) -> str | None:
+        """Infer whether a category has veg options and no non-veg options in the active area.
+
+        Uses actual DB `veg_type` metadata (respecting location & allergen exclusions, without
+        applying the previous temporary `diet_type`). Never assumes a category is vegetarian.
+        """
+        keywords = _CATEGORY_KEYWORDS.get(category.lower(), ())
+        if not keywords:
+            return None
+        veg_types: set[str] = set()
+        for term in keywords:
+            args: dict[str, Any] = {
+                "query": term,
+                "only_open_restaurants": True,
+                "limit": MAX_NEARBY_RESTAURANTS,
+            }
+            _apply_location_filters(args, constraints)
+            if constraints.excluded_allergens:
+                args["excluded_allergens"] = constraints.excluded_allergens
+            try:
+                res = self.executor.execute_tool("search_dishes", args)
+            except Exception:
+                continue
+            if not res.get("ok"):
+                continue
+            for raw in res.get("items", []):
+                dish = DishRead.model_validate(raw)
+                if _matches_category(dish, category):
+                    vt = (
+                        dish.veg_type.value
+                        if hasattr(dish.veg_type, "value")
+                        else str(dish.veg_type)
+                    )
+                    if vt:
+                        veg_types.add(vt.strip().lower())
+        if "veg" in veg_types and "nonveg" not in veg_types:
             return "veg"
         if veg_types == {"nonveg"}:
             return "nonveg"
@@ -962,6 +1014,16 @@ class TwiggyAgentOrchestrator:
 
             # 6. Merge structured request fields + user text extraction.
             # Explicit city in message always wins over ambient header city.
+            # When switching to a new food intent without an explicit diet request, clear a
+            # stale temporary `diet_type="nonveg"` label so category switches (e.g. happy ->
+            # sweets) never claim "no non-veg sweets" or block temporary Veg exploration.
+            if (
+                dish_intent_changed
+                and state.constraints.diet_type == "nonveg"
+                and requested_diet is None
+                and auto_switched_to is None
+            ):
+                state.constraints.diet_type = None
             prev_city = state.constraints.city
             prev_lat = state.constraints.delivery_lat
             prev_lng = state.constraints.delivery_lng
@@ -1278,6 +1340,12 @@ class TwiggyAgentOrchestrator:
         dish_diet: str | None = None
         if extracted.search_query:
             dish_diet = self._infer_dish_diet_from_db(extracted.search_query)
+        elif extracted.requested_category and not extracted.requested_dish_diet:
+            # Category requests (e.g. "sweets", "desserts", "breakfast") check actual DB
+            # `veg_type` metadata in the active delivery area — never assuming every sweet is veg.
+            dish_diet = self._infer_category_diet_from_db(
+                constraints, extracted.requested_category
+            )
         if dish_diet is None:
             # Avoid misclassifying generic ambiguous dishes like "biryani" unless the user
             # explicitly qualified veg/nonveg in the text.
@@ -1285,7 +1353,7 @@ class TwiggyAgentOrchestrator:
         if not dish_diet or dish_diet == active_mode:
             return None, None
 
-        dish_phrase = extracted.search_query or (
+        dish_phrase = extracted.search_query or extracted.requested_category or (
             "a non-vegetarian dish" if dish_diet == "nonveg" else "a vegetarian dish"
         )
         has_provider = bool(self.provider and self.provider.is_available())
@@ -1590,15 +1658,29 @@ class TwiggyAgentOrchestrator:
             if is_pure_refinement and prior_query_for_guard and not effective_query:
                 effective_query = prior_query_for_guard
                 constraints.last_search_query = prior_query_for_guard
-            resolved_new_query = extracted.search_query or _sanitize_search_query(
-                llm_new_dish, None
-            )
+            # Never let a category word ("sweets", "desserts", "breakfast", "mithai") pollute
+            # `effective_query` — otherwise `_search_by_category` searches LIKE '%sweets%'!
+            sanitized_llm_dish = _sanitize_search_query(llm_new_dish, None)
+            if (
+                sanitized_llm_dish
+                and extracted.requested_category
+                and sanitized_llm_dish.strip().lower()
+                == extracted.requested_category.strip().lower()
+            ):
+                sanitized_llm_dish = None
+            resolved_new_query = extracted.search_query or sanitized_llm_dish
             if ai_cleared_intent:
                 dish_intent_changed = True
                 # Clear ALL previous dish-specific context (budget, spice, mood, cuisine,
                 # rejections, shortlist, selection) while preserving global safety,
                 # 10 km location, and explicit conversation_budget.
                 reset_search_context(constraints)
+                if (
+                    constraints.diet_type == "nonveg"
+                    and extracted.diet_type is None
+                    and auto_switched_to is None
+                ):
+                    constraints.diet_type = None
                 constraints.last_search_query = resolved_new_query
                 constraints.last_requested_category = extracted.requested_category
                 constraints.cuisine = extracted.cuisine or llm_c.cuisine
@@ -1646,6 +1728,16 @@ class TwiggyAgentOrchestrator:
                 else None
             )
 
+            # Prevent stale "nonveg" diet tags emitted by the LLM on broad mood/category turns
+            # from causing replies like "no non-veg sweets" when the user didn't request meat.
+            llm_diet_to_merge = llm_c.diet_type
+            if (
+                llm_diet_to_merge == "nonveg"
+                and not extracted.explicit_diet_relax
+                and extracted.diet_type != "nonveg"
+            ):
+                llm_diet_to_merge = None
+
             # Merge ONLY safe LLM-extracted fields (never relax diet via LLM alone,
             # never accept delivery_address from LLM output, and only trust allergen
             # exclusions that come from the user's message/profile/payload so the LLM
@@ -1653,7 +1745,7 @@ class TwiggyAgentOrchestrator:
             constraints = merge_constraints(
                 constraints,
                 city=llm_c.city,
-                diet_type=llm_c.diet_type,
+                diet_type=llm_diet_to_merge,
                 cuisine=llm_c.cuisine,
                 budget=llm_budget_to_merge,
                 budget_scope=llm_budget_scope_to_merge,
@@ -1956,6 +2048,7 @@ class TwiggyAgentOrchestrator:
                         rejected_ids=blocked_ids,
                         rejected_keywords=constraints.rejected_keywords,
                         limit=output_limit,
+                        allow_duplicate_base_names=bool(effective_query),
                     )
 
                 # Strict category safety (e.g., sweets/desserts/breakfast) always overrides wrong
@@ -2000,6 +2093,12 @@ class TwiggyAgentOrchestrator:
                     and not order_preview
                     and not order_confirmed_ok
                 ):
+                    if (
+                        llm_new_dish
+                        and effective_category
+                        and llm_new_dish.strip().lower() == effective_category.strip().lower()
+                    ):
+                        effective_query = None
                     cat_recs = self._search_by_category(
                         constraints,
                         category=effective_category,
@@ -2009,6 +2108,31 @@ class TwiggyAgentOrchestrator:
                     )
                     recommendations = cat_recs
                     category_or_mood_searched = True
+                    # Defensive guard: if category returned 0 matches in active non-veg
+                    # mode with a non-profile diet restriction, retry once using Veg mode
+                    # strictly based on actual DB veg_type metadata (allergens untouched).
+                    if (
+                        not recommendations
+                        and constraints.diet_type == "nonveg"
+                        and constraints.profile_diet_type not in ("veg", "jain")
+                    ):
+                        prev_diet = constraints.diet_type
+                        prev_mode = constraints.explore_mode
+                        constraints.diet_type = "veg"
+                        constraints.explore_mode = "veg"
+                        retry_recs = self._search_by_category(
+                            constraints,
+                            category=effective_category,
+                            search_query=effective_query,
+                            sort_by=category_or_mood_sort,
+                            tool_trace=tool_trace,
+                        )
+                        if retry_recs:
+                            recommendations = retry_recs
+                            auto_switched_to = "veg"
+                        else:
+                            constraints.diet_type = prev_diet
+                            constraints.explore_mode = prev_mode
                 elif (
                     active_mood
                     and not recommendations
