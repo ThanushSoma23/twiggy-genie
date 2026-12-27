@@ -15,6 +15,8 @@ export function GenieAIPage() {
   const {
     isBackendConnected,
     chatMessages,
+    chatExploreMode,
+    setChatExploreMode,
     isSendingChat,
     sendChatMessage,
     resetChat,
@@ -82,6 +84,64 @@ export function GenieAIPage() {
 
       {/* Chat Shell */}
       <div className="flex min-h-[480px] flex-col overflow-hidden rounded-[28px] border border-cream-border bg-cream-card shadow-card">
+        {/* Veg / Non-Veg Exploration Mode Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-cream-border bg-cream/60 px-5 py-3">
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-charcoal-muted">
+              Food mode
+            </span>
+            <div
+              role="group"
+              aria-label="Genie food exploration mode"
+              className="inline-flex items-center rounded-full border border-cream-border bg-white p-0.5 shadow-sm"
+            >
+              <button
+                type="button"
+                aria-pressed={chatExploreMode === 'veg'}
+                onClick={() => setChatExploreMode('veg')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                  chatExploreMode === 'veg'
+                    ? 'bg-emerald-700 text-white shadow-sm'
+                    : 'text-charcoal-soft hover:text-charcoal'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full border ${
+                    chatExploreMode === 'veg'
+                      ? 'border-white/80 bg-emerald-300'
+                      : 'border-emerald-700 bg-emerald-600'
+                  }`}
+                />
+                Veg
+              </button>
+              <button
+                type="button"
+                aria-pressed={chatExploreMode === 'nonveg'}
+                onClick={() => setChatExploreMode('nonveg')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                  chatExploreMode === 'nonveg'
+                    ? 'bg-orange-brand text-white shadow-sm'
+                    : 'text-charcoal-soft hover:text-charcoal'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full border ${
+                    chatExploreMode === 'nonveg'
+                      ? 'border-white/80 bg-amber-200'
+                      : 'border-rose-700 bg-rose-600'
+                  }`}
+                />
+                Non-Veg
+              </button>
+            </div>
+          </div>
+          <p className="text-[11px] text-charcoal-muted">
+            {chatExploreMode === 'veg'
+              ? 'Exploring vegetarian dishes (cart & saved profile unchanged).'
+              : 'Exploring all dishes including non-veg (cart & saved profile unchanged).'}
+          </p>
+        </div>
+
         <div className="flex-1 space-y-5 overflow-y-auto p-5 sm:p-7">
           {chatMessages.map((msg) => {
             const isUser = msg.role === 'user';
@@ -128,7 +188,43 @@ export function GenieAIPage() {
                     </div>
                   )}
 
-                  {msg.clarifyingQuestions && msg.clarifyingQuestions.length > 0 && (
+                  {msg.pendingModeSwitch && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-orange-brand/30 bg-orange-brand/5 px-3.5 py-2.5">
+                      <span className="text-[11px] font-medium text-charcoal-soft">
+                        Switch mode to{' '}
+                        <strong className="font-semibold text-charcoal">
+                          {msg.pendingModeSwitch.target_mode === 'nonveg' ? 'Non-Veg' : 'Veg'}
+                        </strong>
+                        ?
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isSendingChat}
+                        onClick={() =>
+                          void sendChatMessage(
+                            msg.pendingModeSwitch?.target_mode === 'nonveg'
+                              ? 'Yes, switch to Non-Veg'
+                              : 'Yes, switch to Veg',
+                          )
+                        }
+                        className="rounded-full bg-orange-brand px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-orange-hover disabled:opacity-50"
+                      >
+                        Yes, switch
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSendingChat}
+                        onClick={() => void sendChatMessage('No, keep current mode')}
+                        className="rounded-full border border-cream-border bg-white px-3 py-1 text-[11px] font-semibold text-charcoal-soft transition hover:border-charcoal-muted disabled:opacity-50"
+                      >
+                        Not now
+                      </button>
+                    </div>
+                  )}
+
+                  {!msg.pendingModeSwitch &&
+                    msg.clarifyingQuestions &&
+                    msg.clarifyingQuestions.length > 0 && (
                     <div className="flex flex-wrap gap-2">
                       {msg.clarifyingQuestions.map((q) => (
                         <button

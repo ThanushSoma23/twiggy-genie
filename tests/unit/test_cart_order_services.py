@@ -62,18 +62,23 @@ def test_cart_quantity_closed_mixed_budget_and_safety_rules(
     assert cart.restaurant_id == "R001"
     assert len(cart.items) == 1
 
-    # Mixed-restaurant cart must be rejected with 409 Conflict.
+    # Mixed-restaurant cart is now allowed; restaurant_id clears to None when multi-restaurant.
     other_open_dish = sqlite_session.query(Dish).filter_by(restaurant_id="R002").first()
     assert other_open_dish is not None
-    with pytest.raises(ConflictError) as exc_info:
-        cart_svc.add_item("s1", other_open_dish.id, quantity=1)
-    assert exc_info.value.code == "mixed_restaurant_cart"
+    cart = cart_svc.add_item("s1", other_open_dish.id, quantity=1)
+    assert cart.restaurant_id is None
+    assert {item.dish_id for item in cart.items} == {"D0001", other_open_dish.id}
+
+    # Remove second restaurant item -> restaurant_id reverts cleanly to R001.
+    cart = cart_svc.remove_item("s1", other_open_dish.id)
+    assert cart.restaurant_id == "R001"
+    assert len(cart.items) == 1
 
     # Budget limit enforcement on update and add.
     with pytest.raises(BudgetExceededError):
         cart_svc.update_item("s1", "D0001", quantity=2, budget_limit=Decimal("500.00"))
 
-    # Remove last item resets restaurant lock so another restaurant can be used.
+    # Remove last item resets restaurant lock cleanly.
     cart = cart_svc.remove_item("s1", "D0001")
     assert cart.items == []
     assert cart.restaurant_id is None

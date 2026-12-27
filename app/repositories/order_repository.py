@@ -58,6 +58,15 @@ class OrderRepository:
         stmt = select(func.count(Order.id)).where(Order.user_id == user_id)
         return int(self.session.execute(stmt).scalar_one())
 
+    def list_by_cart_id(self, cart_id: uuid.UUID) -> Sequence[Order]:
+        stmt = (
+            select(Order)
+            .where(Order.cart_id == cart_id)
+            .options(selectinload(Order.items))
+            .order_by(Order.restaurant_id.asc(), Order.created_at.asc())
+        )
+        return self.session.execute(stmt).scalars().all()
+
     def create(self, order: Order, items: Sequence[OrderItem]) -> Order:
         order.items = list(items)
         self.session.add(order)

@@ -297,16 +297,32 @@ def test_user_profile_and_cart_rules_enforced(
     item_id = added.json()["cart"]["items"][0]["id"]
     assert added.json()["subtotal"] == "343.00"
 
-    # Mixed-restaurant cart rejected with 409.
-    other_dish = sqlite_session.query(Dish).filter_by(restaurant_id="R002").first()
+    # Mixed-restaurant cart is now allowed in a single cart (pick a safe veg, peanut-free dish).
+    r2_dishes = (
+        sqlite_session.query(Dish)
+        .filter_by(restaurant_id="R002", veg_type="veg", is_available=True)
+        .all()
+    )
+    other_dish = next(
+        (d for d in r2_dishes if "peanut" not in [a.lower() for a in (d.allergens or [])]),
+        None,
+    )
     assert other_dish is not None
     mixed = api_client.post(
         "/api/cart/items",
         headers=headers,
         json={"dish_id": other_dish.id, "quantity": 1},
     )
-    assert mixed.status_code == 409
-    assert mixed.json()["code"] == "mixed_restaurant_cart"
+    assert mixed.status_code == 201
+    mixed_body = mixed.json()
+    assert mixed_body["cart"]["restaurant_id"] is None
+    assert set(mixed_body["restaurant_ids"]) == {"R001", "R002"}
+    other_item_id = next(
+        i["id"] for i in mixed_body["cart"]["items"] if i["dish_id"] == other_dish.id
+    )
+    removed_other = api_client.delete(f"/api/cart/items/{other_item_id}", headers=headers)
+    assert removed_other.status_code == 200
+    assert removed_other.json()["cart"]["restaurant_id"] == "R001"
 
     # Budget limit enforced on PATCH.
     over_budget = api_client.patch(

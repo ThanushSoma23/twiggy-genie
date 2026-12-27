@@ -50,6 +50,8 @@ class CartValidationReport:
 
     valid: bool
     restaurant: Restaurant | None
+    restaurants: list[Restaurant] = field(default_factory=list)
+    restaurant_ids: list[str] = field(default_factory=list)
     lines: list[CartLineSummary] = field(default_factory=list)
     subtotal: Decimal = Decimal("0.00")
     item_count: int = 0
@@ -183,15 +185,7 @@ class CartService:
         if cart.status != "active":
             raise ConflictError("Cart is already checked out and cannot be modified.")
 
-        dish, restaurant = self._require_available_dish(dish_id)
-
-        # Enforce single restaurant per cart.
-        if cart.restaurant_id is not None and cart.restaurant_id != dish.restaurant_id:
-            raise ConflictError(
-                f"Cart already contains items from restaurant '{cart.restaurant_id}'. "
-                f"Clear the cart before adding dish '{dish.id}' from '{dish.restaurant_id}'.",
-                code="mixed_restaurant_cart",
-            )
+        dish, _ = self._require_available_dish(dish_id)
 
         # Deterministic dietary and allergen validation.
         self.safety_service.assert_dish_safe(
@@ -214,7 +208,6 @@ class CartService:
         )
         self._validate_budget(projected, effective_budget)
 
-        cart.restaurant_id = restaurant.id
         if budget_limit is not None:
             cart.budget_limit = budget_limit
         self.cart_repo.upsert_item(
@@ -225,7 +218,18 @@ class CartService:
         )
         self.session.expire(cart, ["items"])
         self.session.refresh(cart, ["items"])
+        self._sync_cart_restaurant_id(cart)
         return cart
+
+    def _sync_cart_restaurant_id(self, cart: Cart) -> None:
+        """Keep Cart.restaurant_id set when all items share one restaurant, else None."""
+        seen: set[str] = set()
+        for item in cart.items:
+            dish = self.dish_repo.get_by_id(item.dish_id)
+            if dish is not None:
+                seen.add(dish.restaurant_id)
+        cart.restaurant_id = next(iter(seen)) if len(seen) == 1 else None
+        self.session.flush()
 
     def update_item(
         self,
@@ -295,9 +299,7 @@ class CartService:
         self.cart_repo.remove_item(item)
         self.session.expire(cart, ["items"])
         self.session.refresh(cart, ["items"])
-        if not cart.items:
-            cart.restaurant_id = None
-            self.session.flush()
+        self._sync_cart_restaurant_id(cart)
         return cart
 
     def clear_cart(self, session_key: str) -> Cart:
@@ -339,20 +341,8 @@ class CartService:
                 safety_disclaimer=self.safety_service.disclaimer,
             )
 
-        restaurant: Restaurant | None = (
-            self.restaurant_repo.get_by_id(cart.restaurant_id)
-            if cart.restaurant_id is not None
-            else None
-        )
-        if restaurant is None:
-            errors.append("Cart restaurant could not be found.")
-        elif not restaurant.is_open:
-            has_closed_restaurant = True
-            errors.append(
-                f"Restaurant '{restaurant.name}' ({restaurant.id}) is currently closed."
-            )
-
-        seen_restaurants: set[str] = set()
+        seen_restaurants: list[str] = []
+        seen_set: set[str] = set()
         for item in cart.items:
             if item.quantity < 1 or item.quantity > self.max_item_quantity:
                 errors.append(f"Invalid quantity {item.quantity} for dish '{item.dish_id}'.")
@@ -360,7 +350,9 @@ class CartService:
             if dish is None:
                 errors.append(f"Dish '{item.dish_id}' no longer exists.")
                 continue
-            seen_restaurants.add(dish.restaurant_id)
+            if dish.restaurant_id not in seen_set:
+                seen_set.add(dish.restaurant_id)
+                seen_restaurants.append(dish.restaurant_id)
             if not dish.is_available:
                 errors.append(f"Dish '{dish.name}' ({dish.id}) is currently unavailable.")
 
@@ -392,10 +384,18 @@ class CartService:
                 )
             )
 
-        if len(seen_restaurants) > 1:
-            errors.append("Cart contains dishes from multiple restaurants.")
-        elif restaurant is not None and seen_restaurants and restaurant.id not in seen_restaurants:
-            errors.append("Cart restaurant does not match items in cart.")
+        restaurants: list[Restaurant] = []
+        for rid in seen_restaurants:
+            rest = self.restaurant_repo.get_by_id(rid)
+            if rest is None:
+                errors.append(f"Restaurant '{rid}' could not be found.")
+                continue
+            restaurants.append(rest)
+            if not rest.is_open:
+                has_closed_restaurant = True
+                errors.append(f"Restaurant '{rest.name}' ({rest.id}) is currently closed.")
+
+        single_restaurant: Restaurant | None = restaurants[0] if len(restaurants) == 1 else None
 
         effective_budget = budget_limit if budget_limit is not None else cart.budget_limit
         if effective_budget is not None and subtotal > effective_budget:
@@ -407,7 +407,9 @@ class CartService:
 
         return CartValidationReport(
             valid=not errors,
-            restaurant=restaurant,
+            restaurant=single_restaurant,
+            restaurants=restaurants,
+            restaurant_ids=seen_restaurants,
             lines=lines,
             subtotal=subtotal,
             item_count=item_count,

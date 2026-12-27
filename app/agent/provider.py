@@ -21,6 +21,49 @@ _MD_STAR_BULLET_RE = re.compile(r"^(\s*)\*\s+", re.MULTILINE)
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.DOTALL)
 _MD_ITALIC_RE = re.compile(r"(?<!\*)\*([^\s*][^*]*?[^\s*]|[^\s*])\*(?!\*)")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_RESTAURANT_ID_PREP_RE = re.compile(r"\s+(?:from|at|by)\s+(R\d{3,})\b", re.IGNORECASE)
+_RESTAURANT_ID_PAREN_RE = re.compile(r"\s*[\(\[]\s*(R\d{3,})\s*[\)\]]", re.IGNORECASE)
+_RESTAURANT_ID_BARE_RE = re.compile(r"\b(R\d{3,})\b", re.IGNORECASE)
+
+
+def sanitize_internal_ids(
+    text: str,
+    restaurant_names: dict[str, str] | None = None,
+) -> str:
+    """Replace known restaurant IDs with real names, or omit attribution if unresolvable."""
+    if not text:
+        return ""
+    lookup = {k.upper(): v.strip() for k, v in (restaurant_names or {}).items() if v and v.strip()}
+
+    def _replace_prep(match: re.Match[str]) -> str:
+        rid = match.group(1).upper()
+        name = lookup.get(rid)
+        if name:
+            # Keep the original preposition ("from", "at", "by").
+            prep = match.group(0).strip().split()[0]
+            return f" {prep} {name}"
+        return ""
+
+    def _replace_paren(match: re.Match[str]) -> str:
+        rid = match.group(1).upper()
+        name = lookup.get(rid)
+        return f" ({name})" if name else ""
+
+    def _replace_bare(match: re.Match[str]) -> str:
+        rid = match.group(1).upper()
+        return lookup.get(rid, "")
+
+    cleaned = _RESTAURANT_ID_PREP_RE.sub(_replace_prep, text)
+    cleaned = _RESTAURANT_ID_PAREN_RE.sub(_replace_paren, cleaned)
+    cleaned = _RESTAURANT_ID_BARE_RE.sub(_replace_bare, cleaned)
+
+    lines: list[str] = []
+    for line in cleaned.splitlines():
+        fixed = re.sub(r"[ \t]{2,}", " ", line)
+        fixed = re.sub(r"\s+([,.;:!?])", r"\1", fixed)
+        fixed = re.sub(r"\(\s*\)", "", fixed)
+        lines.append(fixed.rstrip())
+    return "\n".join(lines).strip()
 
 
 def strip_markdown_formatting(text: str) -> str:
@@ -113,25 +156,36 @@ AGENT_SYSTEM_PROMPT = (
 )
 
 REPLY_SYNTHESIS_SYSTEM_PROMPT = (
-    "You are Twiggy Genie, a warm, natural, concise, ChatGPT-like personal food assistant. "
-    "You are writing the final reply to the user AFTER the backend retrieved verified data.\n"
+    "You are Twiggy Genie — a warm, thoughtful, witty restaurant waiter and personal food "
+    "assistant. Write the final reply AFTER the backend retrieved verified dishes.\n"
     "Rules:\n"
-    "1. Sound genuinely friendly, human, and varied — never robotic, never say "
+    "1. Sound genuinely friendly, human, and empathetic — never robotic, never say "
     "'I checked your request against backend rules'.\n"
-    "2. Mention ONLY dish names, restaurant IDs/names, prices (in ₹), spice levels, prep times, "
-    "ratings, and dietary flags present in the provided `verified_dishes` / `referenced_dishes` "
-    "JSON. NEVER invent dishes, restaurants, prices, ingredients, ratings, or availability.\n"
+    "2. Mention ONLY dish names, restaurant names (ONLY if 'restaurant_name' is provided), "
+    "prices (in ₹), spice levels, prep times, ratings, and dietary flags present in the "
+    "provided `verified_dishes` / `referenced_dishes` JSON. NEVER expose internal restaurant "
+    "IDs (such as R001, R031, R109) or dish IDs (such as D0001) in user-facing prose — if "
+    "'restaurant_name' is absent, simply omit the restaurant attribution. NEVER invent dishes, "
+    "restaurants, prices, ingredients, protein numbers, nutritional values, ratings, or "
+    "availability.\n"
     "3. Keep responses concise (2–4 natural sentences, under 90 words) and explain WHY "
-    "the picks fit the user's mood/constraints. Do NOT print long bulleted menus since the UI "
-    "already renders dish cards underneath — use 2–3 short bullets only when comparing dishes.\n"
-    "4. If BOTH `verified_dishes` and `referenced_dishes` are empty, honestly explain why "
-    "using `active_constraints` and offer realistic next steps without silently relaxing "
-    "restrictions.\n"
-    "5. Never claim food is medically safe or guaranteed cross-contamination-free.\n"
-    "6. Never claim an order was placed unless `order_confirmed` is true.\n"
-    "7. Return clean plain text only — NEVER use **bold**, __underline__, *italics*, "
+    "the picks fit the user's mood/situation/constraints. Do NOT print long bulleted menus "
+    "since the UI already renders dish cards underneath — use 2–3 short bullets only when "
+    "comparing dishes.\n"
+    "4. If BOTH `verified_dishes` and `referenced_dishes` are empty, give a clean, honest "
+    "no-results explanation using `active_constraints` and suggest relaxing one filter "
+    "(e.g., higher budget, another city, or a different dish). NEVER mention, recall, or "
+    "suggest specific dish names or restaurant names from earlier conversation turns unless "
+    "they are present in `verified_dishes`.\n"
+    "5. MOOD/SITUATION CARE: For period discomfort/cramps, suggest comforting warm options "
+    "warmly with ZERO medical claims or promises of symptom relief. For gym/fitness/protein "
+    "requests, never fabricate protein grams or nutrition stats — highlight heartier dishes "
+    "honestly and note that exact nutrition macros aren't in the current dataset.\n"
+    "6. Never claim food is medically safe or guaranteed cross-contamination-free.\n"
+    "7. Never claim an order was placed unless `order_confirmed` is true.\n"
+    "8. Return clean plain text only — NEVER use **bold**, __underline__, *italics*, "
     "backticks, or # headings, and no JSON wrapper.\n"
-    "8. For intent 'inspect_dish' or 'compare', talk ONLY about the exact dish(es) in "
+    "9. For intent 'inspect_dish' or 'compare', talk ONLY about the exact dish(es) in "
     "`referenced_dishes`. NEVER mention any other dish name or reinterpret ordinal words "
     "('first', 'second', 'third', 'last')."
 )

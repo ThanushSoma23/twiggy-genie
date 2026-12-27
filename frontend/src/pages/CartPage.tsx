@@ -7,9 +7,9 @@ import { formatINR } from '../data/mockData';
 export function CartPage() {
   const {
     isBackendConnected,
+    isLoadingCatalog,
+    getRestaurantById,
     cart,
-    cartRestaurantId,
-    cartRestaurantName,
     cartValidationErrors,
     safetyDisclaimer,
     isCartBusy,
@@ -79,89 +79,116 @@ export function CartPage() {
       )}
 
       <div className="grid gap-7 lg:grid-cols-[1fr_360px]">
-        {/* Items list */}
-        <div className="space-y-4">
-          <div className="flex items-center justify-between rounded-2xl border border-cream-border bg-forest px-5 py-4 text-cream">
-            <div>
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-gold">
-                Ordering from
-              </p>
-              <Link
-                to={`/restaurants/${cartRestaurantId}`}
-                className="font-serif text-xl font-semibold text-white hover:text-gold"
-              >
-                {cartRestaurantName}
-              </Link>
-            </div>
-            <Link
-              to={`/restaurants/${cartRestaurantId}`}
-              className="rounded-full bg-white/10 px-4 py-1.5 text-xs font-semibold text-cream transition hover:bg-white/20"
-            >
-              Add more
-            </Link>
-          </div>
-
-          <div className="divide-y divide-cream-border overflow-hidden rounded-2xl border border-cream-border bg-cream-card shadow-card">
-            {cart.map(({ dish, quantity }) => (
-              <div key={dish.id} className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:p-5">
-                <img
-                  src={dish.image}
-                  alt={dish.name}
-                  className="h-24 w-full rounded-xl object-cover sm:h-20 sm:w-20 sm:shrink-0"
-                />
-
-                <div className="min-w-0 flex-1">
-                  <DietBadge vegType={dish.vegType} jainFriendly={dish.jainFriendly} compact />
-                  <h3 className="mt-1 font-serif text-lg font-semibold text-charcoal">
-                    {dish.name}
-                  </h3>
-                  <p className="text-xs font-medium text-charcoal-muted">
-                    {formatINR(dish.price)} each
-                  </p>
+        {/* Items list grouped by restaurant */}
+        <div className="space-y-5">
+          {Object.entries(
+            cart.reduce<Record<string, typeof cart>>((acc, item) => {
+              const key = item.dish.restaurantId;
+              (acc[key] ??= []).push(item);
+              return acc;
+            }, {}),
+          ).map(([restId, items]) => {
+            const rawRestName =
+              getRestaurantById(restId)?.name || items[0]?.dish.restaurantName || '';
+            const safeRestName =
+              rawRestName && !/^R\d{3,}$/i.test(rawRestName)
+                ? rawRestName
+                : isLoadingCatalog
+                  ? 'Loading restaurant…'
+                  : 'Restaurant';
+            const restName = safeRestName;
+            return (
+              <div key={restId} className="space-y-3">
+                <div className="flex items-center justify-between rounded-2xl border border-cream-border bg-forest px-5 py-4 text-cream">
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-gold">
+                      Ordering from
+                    </p>
+                    <Link
+                      to={`/restaurants/${restId}`}
+                      className="font-serif text-xl font-semibold text-white hover:text-gold"
+                    >
+                      {restName}
+                    </Link>
+                  </div>
+                  <Link
+                    to={`/restaurants/${restId}`}
+                    className="rounded-full bg-white/10 px-4 py-1.5 text-xs font-semibold text-cream transition hover:bg-white/20"
+                  >
+                    Add more
+                  </Link>
                 </div>
 
-                <div className="flex items-center justify-between gap-4 sm:justify-end">
-                  <div className="inline-flex items-center gap-1 rounded-full border border-cream-border bg-white px-1.5 py-1">
-                    <button
-                      type="button"
-                      disabled={isCartBusy}
-                      onClick={() => void updateQuantity(dish.id, quantity - 1)}
-                      className="flex h-7 w-7 items-center justify-center rounded-full text-charcoal transition hover:bg-cream-deep disabled:opacity-50"
-                      aria-label={`Decrease ${dish.name}`}
+                <div className="divide-y divide-cream-border overflow-hidden rounded-2xl border border-cream-border bg-cream-card shadow-card">
+                  {items.map(({ dish, quantity }) => (
+                    <div
+                      key={dish.id}
+                      className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:p-5"
                     >
-                      <Minus className="h-3.5 w-3.5" />
-                    </button>
-                    <span className="min-w-[1.5rem] text-center text-sm font-bold text-charcoal">
-                      {quantity}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={isCartBusy}
-                      onClick={() => void updateQuantity(dish.id, quantity + 1)}
-                      className="flex h-7 w-7 items-center justify-center rounded-full text-charcoal transition hover:bg-cream-deep disabled:opacity-50"
-                      aria-label={`Increase ${dish.name}`}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                      <img
+                        src={dish.image}
+                        alt={dish.name}
+                        className="h-24 w-full rounded-xl object-cover sm:h-20 sm:w-20 sm:shrink-0"
+                      />
 
-                  <span className="min-w-[68px] text-right font-serif text-lg font-bold text-charcoal">
-                    {formatINR(dish.price * quantity)}
-                  </span>
+                      <div className="min-w-0 flex-1">
+                        <DietBadge vegType={dish.vegType} jainFriendly={dish.jainFriendly} compact />
+                        <h3 className="mt-1 font-serif text-lg font-semibold text-charcoal">
+                          {dish.name}
+                        </h3>
+                        <p className="text-xs font-medium text-charcoal-muted">
+                          {formatINR(dish.price)} each
+                          {rawRestName && !/^R\d{3,}$/i.test(rawRestName)
+                            ? ` · ${rawRestName}`
+                            : ''}
+                        </p>
+                      </div>
 
-                  <button
-                    type="button"
-                    disabled={isCartBusy}
-                    onClick={() => void removeFromCart(dish.id)}
-                    className="rounded-lg p-1.5 text-charcoal-muted transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
-                    aria-label={`Remove ${dish.name}`}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                      <div className="flex items-center justify-between gap-4 sm:justify-end">
+                        <div className="inline-flex items-center gap-1 rounded-full border border-cream-border bg-white px-1.5 py-1">
+                          <button
+                            type="button"
+                            disabled={isCartBusy}
+                            onClick={() => void updateQuantity(dish.id, quantity - 1)}
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-charcoal transition hover:bg-cream-deep disabled:opacity-50"
+                            aria-label={`Decrease ${dish.name}`}
+                          >
+                            <Minus className="h-3.5 w-3.5" />
+                          </button>
+                          <span className="min-w-[1.5rem] text-center text-sm font-bold text-charcoal">
+                            {quantity}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isCartBusy}
+                            onClick={() => void updateQuantity(dish.id, quantity + 1)}
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-charcoal transition hover:bg-cream-deep disabled:opacity-50"
+                            aria-label={`Increase ${dish.name}`}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <span className="min-w-[68px] text-right font-serif text-lg font-bold text-charcoal">
+                          {formatINR(dish.price * quantity)}
+                        </span>
+
+                        <button
+                          type="button"
+                          disabled={isCartBusy}
+                          onClick={() => void removeFromCart(dish.id)}
+                          className="rounded-lg p-1.5 text-charcoal-muted transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                          aria-label={`Remove ${dish.name}`}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
-            ))}
-          </div>
+            );
+          })}
         </div>
 
         {/* Summary card */}

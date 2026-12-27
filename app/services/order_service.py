@@ -39,7 +39,7 @@ from app.repositories.dish_repository import DishRepository
 from app.repositories.order_repository import OrderRepository
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.schemas.common import DietType
-from app.services.cart_service import CartService
+from app.services.cart_service import CartLineSummary, CartService
 from app.services.eta_service import ETAResult, ETAService
 from app.services.restaurant_service import RestaurantService
 from app.services.safety_service import SafetyService
@@ -52,6 +52,16 @@ def _money(value: Decimal) -> Decimal:
 
 
 @dataclass(frozen=True)
+class OrderPreviewGroupResult:
+    """Per-restaurant preview snapshot inside a single checkout operation."""
+
+    order: Order
+    confirmation_token: str
+    eta: ETAResult
+    requires_high_value_confirmation: bool
+
+
+@dataclass(frozen=True)
 class OrderPreviewResult:
     """Preview snapshot returned before explicit user confirmation."""
 
@@ -61,6 +71,12 @@ class OrderPreviewResult:
     requires_high_value_confirmation: bool
     high_value_threshold: Decimal
     safety_disclaimer: str
+    groups: list[OrderPreviewGroupResult] | None = None
+    combined_subtotal: Decimal | None = None
+    combined_delivery_fee: Decimal | None = None
+    combined_tax: Decimal | None = None
+    combined_total_amount: Decimal | None = None
+    is_multi_restaurant: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +85,7 @@ class OrderConfirmResult:
 
     order: Order
     replayed: bool
+    orders: list[Order] | None = None
 
 
 class OrderService:
@@ -153,95 +170,139 @@ class OrderService:
             budget_limit=budget_limit,
             require_non_empty=True,
         )
-        if not validation.valid or validation.restaurant is None:
+        if not validation.valid or not validation.restaurants:
             message = " ".join(validation.errors) or "Cart failed validation."
-            if validation.has_closed_restaurant and validation.restaurant is not None:
-                self.restaurant_service.assert_restaurant_open(validation.restaurant)
+            if validation.has_closed_restaurant:
+                closed_rest = next((r for r in validation.restaurants if not r.is_open), None)
+                if closed_rest is not None:
+                    self.restaurant_service.assert_restaurant_open(closed_rest)
             if validation.has_safety_violation:
                 raise SafetyViolationError(message)
             if validation.has_budget_exceeded:
                 raise BudgetExceededError(message)
             raise ValidationError(message)
 
-        restaurant = validation.restaurant
-        subtotal = _money(validation.subtotal)
-        delivery_fee = self.default_delivery_fee
-        tax = _money(subtotal * self.tax_rate)
-        total_amount = _money(subtotal + delivery_fee + tax)
+        # Group validated lines by restaurant_id (deterministic order).
+        rest_by_id = {rest.id: rest for rest in validation.restaurants}
+        lines_by_rest: dict[str, list[CartLineSummary]] = {}
+        for line in validation.lines:
+            lines_by_rest.setdefault(line.restaurant_id, []).append(line)
 
-        prep_times = [line.prep_minutes for line in validation.lines]
-        if delivery_lat is not None and delivery_lng is not None:
-            eta = self.eta_service.calculate_delivery_eta(
-                restaurant,
-                prep_times,
-                delivery_lat,
-                delivery_lng,
-            )
-        else:
-            eta = self.eta_service.prep_only_provisional_eta(prep_times)
+        ordered_rids = sorted(lines_by_rest.keys())
+        is_multi = len(ordered_rids) > 1
+        checkout_group_id = uuid.uuid4().hex
 
-        requires_high_value = total_amount > self.high_value_threshold
-        raw_token = generate_confirmation_token()
-        order_number = f"TG-{uuid.uuid4().hex[:10].upper()}"
-        preview_idem_key = f"preview-{uuid.uuid4().hex}"
-
-        order = Order(
-            order_number=order_number,
-            user_id=user_id if user_id is not None else cart.user_id,
-            restaurant_id=restaurant.id,
-            cart_id=cart.id,
-            idempotency_key=preview_idem_key,
-            status="pending_confirmation",
-            currency=self.currency,
-            subtotal=subtotal,
-            delivery_fee=delivery_fee,
-            tax=tax,
-            total_amount=total_amount,
-            delivery_address=cleaned_address,
-            delivery_lat=delivery_lat,
-            delivery_lng=delivery_lng,
-            eta_minutes=eta.total_eta_minutes,
-            eta_is_provisional=eta.is_provisional,
-            confirmation_token=hash_token(raw_token),
-            high_value_confirmed=False,
-            safety_summary={
-                "diet_ok": True,
-                "allergen_ok": True,
-                "diet_type_checked": (
-                    diet_type.value if isinstance(diet_type, DietType) else diet_type
-                ),
-                "excluded_allergens_checked": list(excluded_allergens or []),
-                "requires_high_value_confirmation": requires_high_value,
-                "high_value_threshold": str(self.high_value_threshold),
-                "eta_provider": eta.provider_name,
-                "eta_label": eta.estimate_label,
-                "disclaimer": self.safety_service.disclaimer,
-            },
+        combined_subtotal = _money(
+            sum((_money(line.line_total) for line in validation.lines), Decimal("0.00"))
         )
-        order_items = [
-            OrderItem(
-                dish_id=line.dish_id,
-                dish_name_snapshot=line.dish_name,
-                quantity=line.quantity,
-                unit_price=line.unit_price,
-                line_total=line.line_total,
-                dietary_snapshot={
-                    "veg_type": line.veg_type,
-                    "jain_friendly": line.jain_friendly,
-                    "allergens": line.allergens,
+        combined_delivery_fee = _money(self.default_delivery_fee * len(ordered_rids))
+        combined_tax = _money(combined_subtotal * self.tax_rate)
+        combined_total = _money(combined_subtotal + combined_delivery_fee + combined_tax)
+        requires_high_value = combined_total > self.high_value_threshold
+
+        # Shared primary token verifies the whole checkout group atomically.
+        primary_raw_token = generate_confirmation_token()
+        group_results: list[OrderPreviewGroupResult] = []
+
+        for idx, rid in enumerate(ordered_rids):
+            restaurant = rest_by_id[rid]
+            group_lines = lines_by_rest[rid]
+            group_subtotal = _money(
+                sum((_money(line.line_total) for line in group_lines), Decimal("0.00"))
+            )
+            group_delivery_fee = self.default_delivery_fee
+            group_tax = _money(group_subtotal * self.tax_rate)
+            group_total = _money(group_subtotal + group_delivery_fee + group_tax)
+            prep_times = [line.prep_minutes for line in group_lines]
+            if delivery_lat is not None and delivery_lng is not None:
+                eta = self.eta_service.calculate_delivery_eta(
+                    restaurant,
+                    prep_times,
+                    delivery_lat,
+                    delivery_lng,
+                )
+            else:
+                eta = self.eta_service.prep_only_provisional_eta(prep_times)
+
+            raw_token = primary_raw_token if idx == 0 else generate_confirmation_token()
+            order_number = f"TG-{uuid.uuid4().hex[:10].upper()}"
+            preview_idem_key = f"preview-{uuid.uuid4().hex}"
+
+            order = Order(
+                order_number=order_number,
+                user_id=user_id if user_id is not None else cart.user_id,
+                restaurant_id=restaurant.id,
+                cart_id=cart.id,
+                idempotency_key=preview_idem_key,
+                status="pending_confirmation",
+                currency=self.currency,
+                subtotal=group_subtotal,
+                delivery_fee=group_delivery_fee,
+                tax=group_tax,
+                total_amount=group_total,
+                delivery_address=cleaned_address,
+                delivery_lat=delivery_lat,
+                delivery_lng=delivery_lng,
+                eta_minutes=eta.total_eta_minutes,
+                eta_is_provisional=eta.is_provisional,
+                confirmation_token=hash_token(raw_token),
+                high_value_confirmed=False,
+                safety_summary={
+                    "diet_ok": True,
+                    "allergen_ok": True,
+                    "diet_type_checked": (
+                        diet_type.value if isinstance(diet_type, DietType) else diet_type
+                    ),
+                    "excluded_allergens_checked": list(excluded_allergens or []),
+                    "requires_high_value_confirmation": requires_high_value,
+                    "high_value_threshold": str(self.high_value_threshold),
+                    "checkout_group_id": checkout_group_id,
+                    "checkout_group_size": len(ordered_rids),
+                    "combined_total_amount": str(combined_total),
+                    "eta_provider": eta.provider_name,
+                    "eta_label": eta.estimate_label,
+                    "disclaimer": self.safety_service.disclaimer,
                 },
             )
-            for line in validation.lines
-        ]
-        self.order_repo.create(order, order_items)
+            order_items = [
+                OrderItem(
+                    dish_id=line.dish_id,
+                    dish_name_snapshot=line.dish_name,
+                    quantity=line.quantity,
+                    unit_price=line.unit_price,
+                    line_total=line.line_total,
+                    dietary_snapshot={
+                        "veg_type": line.veg_type,
+                        "jain_friendly": line.jain_friendly,
+                        "allergens": line.allergens,
+                    },
+                )
+                for line in group_lines
+            ]
+            self.order_repo.create(order, order_items)
+            group_results.append(
+                OrderPreviewGroupResult(
+                    order=order,
+                    confirmation_token=raw_token,
+                    eta=eta,
+                    requires_high_value_confirmation=requires_high_value,
+                )
+            )
 
+        primary = group_results[0]
         return OrderPreviewResult(
-            order=order,
-            confirmation_token=raw_token,
-            eta=eta,
+            order=primary.order,
+            confirmation_token=primary.confirmation_token,
+            eta=primary.eta,
             requires_high_value_confirmation=requires_high_value,
             high_value_threshold=self.high_value_threshold,
             safety_disclaimer=self.safety_service.disclaimer,
+            groups=group_results,
+            combined_subtotal=combined_subtotal,
+            combined_delivery_fee=combined_delivery_fee,
+            combined_tax=combined_tax,
+            combined_total_amount=combined_total,
+            is_multi_restaurant=is_multi,
         )
 
     def assert_order_owner(
@@ -293,7 +354,7 @@ class OrderService:
         if not cleaned_idem:
             raise ValidationError("idempotency_key is required to confirm an order.")
 
-        # Idempotent replay check: enforce ownership before returning an existing order.
+        # Idempotent replay check: enforce ownership before returning existing order(s).
         existing_by_key = self.order_repo.get_by_idempotency_key(cleaned_idem)
         if existing_by_key is not None and existing_by_key.status != "pending_confirmation":
             self.assert_order_owner(
@@ -301,7 +362,18 @@ class OrderService:
                 user_id=user_id,
                 session_key=session_key,
             )
-            return OrderConfirmResult(order=existing_by_key, replayed=True)
+            replay_group = [existing_by_key]
+            group_id = (existing_by_key.safety_summary or {}).get("checkout_group_id")
+            if group_id and existing_by_key.cart_id is not None:
+                siblings = [
+                    candidate
+                    for candidate in self.order_repo.list_by_cart_id(existing_by_key.cart_id)
+                    if (candidate.safety_summary or {}).get("checkout_group_id") == group_id
+                    and candidate.status != "pending_confirmation"
+                ]
+                if siblings:
+                    replay_group = siblings
+            return OrderConfirmResult(order=existing_by_key, replayed=True, orders=replay_group)
 
         order = self.order_repo.get_by_id(order_id)
         if order is None:
@@ -339,53 +411,80 @@ class OrderService:
                 "Create a new preview to change the delivery address."
             )
 
-        # High-value order double-confirmation gate (strictly above threshold, default INR 2,000).
-        if order.total_amount > self.high_value_threshold and high_value_confirmed is not True:
+        # Gather all sibling preview orders belonging to this checkout group.
+        group_orders: list[Order] = [order]
+        group_id = (order.safety_summary or {}).get("checkout_group_id")
+        if group_id and order.cart_id is not None:
+            siblings = [
+                candidate
+                for candidate in self.order_repo.list_by_cart_id(order.cart_id)
+                if candidate.id != order.id
+                and candidate.status == "pending_confirmation"
+                and (candidate.safety_summary or {}).get("checkout_group_id") == group_id
+            ]
+            for sib in siblings:
+                self.assert_order_owner(sib, user_id=user_id, session_key=session_key)
+                group_orders.append(sib)
+
+        # High-value order double-confirmation gate across the entire checkout total.
+        combined_total = _money(
+            sum((_money(o.total_amount) for o in group_orders), Decimal("0.00"))
+        )
+        if combined_total > self.high_value_threshold and high_value_confirmed is not True:
             raise HighValueConfirmationRequiredError(
-                f"Order total (INR {order.total_amount:.2f}) exceeds the high-value threshold "
+                f"Order total (INR {combined_total:.2f}) exceeds the high-value threshold "
                 f"(INR {self.high_value_threshold:.2f}). "
                 "Additional explicit confirmation (high_value_confirmed=True) is required."
             )
 
-        # Full backend revalidation before confirming.
-        restaurant = self.restaurant_repo.get_by_id(order.restaurant_id)
-        if restaurant is None:
-            raise NotFoundError(f"Restaurant '{order.restaurant_id}' was not found.")
-        self.restaurant_service.assert_restaurant_open(restaurant)
+        # Full backend revalidation across ALL orders in the checkout group before mutating.
+        combined_subtotal = Decimal("0.00")
+        for grp_order in group_orders:
+            restaurant = self.restaurant_repo.get_by_id(grp_order.restaurant_id)
+            if restaurant is None:
+                raise NotFoundError(f"Restaurant '{grp_order.restaurant_id}' was not found.")
+            self.restaurant_service.assert_restaurant_open(restaurant)
 
-        recomputed_subtotal = Decimal("0.00")
-        for item in order.items:
-            dish = self.dish_repo.get_by_id(item.dish_id)
-            if dish is None:
-                raise NotFoundError(f"Dish '{item.dish_id}' no longer exists.")
-            if not dish.is_available:
-                raise ValidationError(f"Dish '{dish.name}' ({dish.id}) is no longer available.")
-            if dish.restaurant_id != order.restaurant_id:
-                raise ConflictError("Order items must all belong to the same restaurant.")
-            self.safety_service.assert_dish_safe(
-                dish,
-                diet_type=diet_type,
-                excluded_allergens=excluded_allergens,
-            )
-            current_price = _money(Decimal(dish.price))
-            if current_price != _money(item.unit_price):
-                raise ConflictError(
-                    f"Price for dish '{dish.name}' ({dish.id}) changed since preview. "
-                    "Please create a new order preview."
+            for item in grp_order.items:
+                dish = self.dish_repo.get_by_id(item.dish_id)
+                if dish is None:
+                    raise NotFoundError(f"Dish '{item.dish_id}' no longer exists.")
+                if not dish.is_available:
+                    raise ValidationError(
+                        f"Dish '{dish.name}' ({dish.id}) is no longer available."
+                    )
+                if dish.restaurant_id != grp_order.restaurant_id:
+                    raise ConflictError("Order items must all belong to the same restaurant.")
+                self.safety_service.assert_dish_safe(
+                    dish,
+                    diet_type=diet_type,
+                    excluded_allergens=excluded_allergens,
                 )
-            recomputed_subtotal += current_price * item.quantity
+                current_price = _money(Decimal(dish.price))
+                if current_price != _money(item.unit_price):
+                    raise ConflictError(
+                        f"Price for dish '{dish.name}' ({dish.id}) changed since preview. "
+                        "Please create a new order preview."
+                    )
+                combined_subtotal += current_price * item.quantity
 
-        if budget_limit is not None and recomputed_subtotal > budget_limit:
+        if budget_limit is not None and combined_subtotal > budget_limit:
             raise BudgetExceededError(
-                f"Order subtotal (INR {recomputed_subtotal:.2f}) exceeds budget limit "
+                f"Order subtotal (INR {combined_subtotal:.2f}) exceeds budget limit "
                 f"(INR {budget_limit:.2f})."
             )
 
-        order.status = "confirmed"
-        order.idempotency_key = cleaned_idem
-        order.high_value_confirmed = bool(high_value_confirmed)
-        order.confirmed_at = utcnow()
-        order.confirmation_token = None  # Single-use token invalidated upon confirm.
+        now = utcnow()
+        for grp_order in group_orders:
+            grp_order.status = "confirmed"
+            grp_order.idempotency_key = (
+                cleaned_idem
+                if grp_order.id == order.id
+                else f"{cleaned_idem[:112]}:{grp_order.restaurant_id}"
+            )
+            grp_order.high_value_confirmed = bool(high_value_confirmed)
+            grp_order.confirmed_at = now
+            grp_order.confirmation_token = None  # Single-use token invalidated upon confirm.
 
         if order.cart_id is not None:
             cart = self.cart_repo.get_by_id(order.cart_id)
@@ -394,7 +493,7 @@ class OrderService:
                 self.cart_repo.archive_checked_out_cart(cart)
 
         self.session.flush()
-        return OrderConfirmResult(order=order, replayed=False)
+        return OrderConfirmResult(order=order, replayed=False, orders=group_orders)
 
     def get_order_status(self, order_id: uuid.UUID) -> Order:
         """Retrieve an order and its line items by ID."""

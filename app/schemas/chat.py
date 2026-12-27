@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -10,6 +10,8 @@ from app.schemas.cart import CartSummaryResponse
 from app.schemas.common import DietType
 from app.schemas.dish import DishRead
 from app.schemas.order import OrderPreviewResponse
+
+ExploreMode = Literal["veg", "nonveg"]
 
 
 class ChatRequest(BaseModel):
@@ -19,6 +21,10 @@ class ChatRequest(BaseModel):
     city: str | None = Field(default=None, max_length=100)
     delivery_address: str | None = Field(default=None, max_length=500)
     diet_type: DietType | None = None
+    explore_mode: ExploreMode | None = Field(
+        default=None,
+        description="Optional frontend Veg/Non-Veg exploration toggle ('veg' | 'nonveg').",
+    )
     excluded_allergens: list[str] = Field(default_factory=list)
     max_price: int | None = Field(default=None, gt=0)
 
@@ -46,6 +52,8 @@ class ChatResponse(BaseModel):
     cart: CartSummaryResponse | None = None
     order_preview: OrderPreviewResponse | None = None
     requires_confirmation: bool = False
+    explore_mode: ExploreMode | None = None
+    pending_mode_switch: dict[str, Any] | None = None
     tool_trace: list[str] = Field(default_factory=list)
     active_constraints: dict[str, Any] = Field(default_factory=dict)
     safety_disclaimer: str

@@ -979,7 +979,7 @@
           "cart"
         ],
         "summary": "Add item to cart",
-        "description": "Adds a dish to the active cart enforcing open status, single-restaurant policy, dietary/allergen safety, quantity limits, and budget limits.",
+        "description": "Adds a dish to the active cart enforcing open status, dietary/allergen safety, quantity limits, and budget limits. Dishes from multiple restaurants are supported in one cart.",
         "operationId": "add_cart_item_api_cart_items_post",
         "parameters": [
           {
@@ -2341,6 +2341,13 @@
             "type": "array",
             "title": "Validation Errors"
           },
+          "restaurant_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restaurant Ids"
+          },
           "safety_disclaimer": {
             "type": "string",
             "title": "Safety Disclaimer"
@@ -2422,6 +2429,22 @@
                 "type": "null"
               }
             ]
+          },
+          "explore_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "veg",
+                  "nonveg"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Explore Mode",
+            "description": "Optional frontend Veg/Non-Veg exploration toggle ('veg' | 'nonveg')."
           },
           "excluded_allergens": {
             "items": {
@@ -2520,6 +2543,33 @@
             "type": "boolean",
             "title": "Requires Confirmation",
             "default": false
+          },
+          "explore_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "veg",
+                  "nonveg"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Explore Mode"
+          },
+          "pending_mode_switch": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Mode Switch"
           },
           "tool_trace": {
             "items": {
@@ -3078,6 +3128,13 @@
           "replayed": {
             "type": "boolean",
             "title": "Replayed"
+          },
+          "orders": {
+            "items": {
+              "$ref": "#/components/schemas/OrderRead"
+            },
+            "type": "array",
+            "title": "Orders"
           }
         },
         "type": "object",
@@ -3169,6 +3226,32 @@
           "offset"
         ],
         "title": "OrderListResponse"
+      },
+      "OrderPreviewGroupRead": {
+        "properties": {
+          "order": {
+            "$ref": "#/components/schemas/OrderRead"
+          },
+          "confirmation_token": {
+            "type": "string",
+            "title": "Confirmation Token"
+          },
+          "eta": {
+            "$ref": "#/components/schemas/ETAEstimateRead"
+          },
+          "requires_high_value_confirmation": {
+            "type": "boolean",
+            "title": "Requires High Value Confirmation"
+          }
+        },
+        "type": "object",
+        "required": [
+          "order",
+          "confirmation_token",
+          "eta",
+          "requires_high_value_confirmation"
+        ],
+        "title": "OrderPreviewGroupRead"
       },
       "OrderPreviewRequest": {
         "properties": {
@@ -3268,6 +3351,66 @@
           "safety_disclaimer": {
             "type": "string",
             "title": "Safety Disclaimer"
+          },
+          "orders": {
+            "items": {
+              "$ref": "#/components/schemas/OrderPreviewGroupRead"
+            },
+            "type": "array",
+            "title": "Orders"
+          },
+          "combined_subtotal": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Combined Subtotal"
+          },
+          "combined_delivery_fee": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Combined Delivery Fee"
+          },
+          "combined_tax": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Combined Tax"
+          },
+          "combined_total_amount": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Combined Total Amount"
+          },
+          "is_multi_restaurant": {
+            "type": "boolean",
+            "title": "Is Multi Restaurant",
+            "default": false
           }
         },
         "type": "object",

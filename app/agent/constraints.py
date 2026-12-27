@@ -134,11 +134,62 @@ _SURPRISE_RE = re.compile(
 _COMPARE_RE = re.compile(r"\b(?:compare|difference between|vs\.?|versus)\b", re.IGNORECASE)
 
 _MOOD_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("light", r"\b(?:light|healthy|clean|low[\s-]?cal|salad|fresh|nutritious)\b"),
+    (
+        "period",
+        r"\b(?:period|periods|cramps?|menstrual|pms|period discomfort|time of the month)\b",
+    ),
+    (
+        "gym",
+        r"\b(?:gym|workout|post[\s-]?workout|fitness|high[\s-]?protein|"
+        r"protein[\s-]?rich|protein|gains|bulking|cutting)\b",
+    ),
+    (
+        "happy",
+        r"\b(?:happy|celebrat\w*|promotion|birthday|anniversary|party|"
+        r"good news|great day|special occasion|treat myself)\b",
+    ),
+    (
+        "sad",
+        r"\b(?:sad|down|upset|stressed|stress|anxious|bad day|"
+        r"heartbroken|rough day|lonely|blue)\b",
+    ),
+    (
+        "tired",
+        r"\b(?:tired|exhausted|sleepy|low energy|drained|lazy|no energy|beat|long day)\b",
+    ),
+    (
+        "adventurous",
+        r"\b(?:adventurous|something new|new cuisine|new flavour|new flavor|"
+        r"try something unique|exotic|unusual)\b",
+    ),
+    ("refreshing", r"\b(?:refreshing|cool|cooling|fresh|summer|light and fresh)\b"),
+    ("crunchy", r"\b(?:crunchy|crispy|crisp|fried)\b"),
+    ("light", r"\b(?:light|healthy|clean|low[\s-]?cal|salad|nutritious)\b"),
     ("sweet", r"\b(?:sweet|dessert|desserts|mithai|sugar|craving sweet|chocolate)\b"),
     ("comforting", r"\b(?:comfort|comforting|cozy|warm|heavy|filling|hearty)\b"),
     ("spicy", r"\b(?:spicy|fiery|hot|tangy|chatpata|masaledar)\b"),
     ("snack", r"\b(?:snack|snacks|chaat|street food|munchies|bite)\b"),
+)
+
+_EXPLICIT_SWITCH_TO_NONVEG_RE = re.compile(
+    r"\b(?:switch|change|move|flip|set|go)\s+(?:the\s+|mode\s+)?(?:to\s+)?non[\s-]?veg(?:etarian)?\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SWITCH_TO_VEG_RE = re.compile(
+    r"\b(?:switch|change|move|flip|set|go)\s+(?:the\s+|mode\s+)?(?:to\s+)?(?:pure\s+)?veg(?:etarian)?\b",
+    re.IGNORECASE,
+)
+
+# Clearly vegetarian iconic dish names (used for Non-Veg -> Veg mode switch prompt).
+_CLEARLY_VEG_DISH_RE = re.compile(
+    r"\b(?:paneer\s+butter\s+masala|kadai\s+paneer|chilli\s+paneer|palak\s+paneer|"
+    r"paneer\s+tikka|paneer\s+biryani|veg\s+dum\s+biryani|veg\s+biryani|vegetarian\s+biryani|"
+    r"veg\s+manchurian|veg\s+hakka\s+noodles|dal\s+makhani|dal\s+tadka|chole\s+bhature|"
+    r"aloo\s+paratha|masala\s+dosa|mysore\s+masala\s+dosa|idli\s+sambar|medu\s+vada|"
+    r"rava\s+upma|millet\s+khichdi|quinoa\s+salad|pav\s+bhaji|vada\s+pav|pani\s+puri|"
+    r"bhel\s+puri|dabeli|gulab\s+jamun|rasmalai|fruit\s+custard|sprouts\s+chaat|"
+    r"peanut\s+chikki|paneer)\b",
+    re.IGNORECASE,
 )
 
 _CUISINE_ALIASES: tuple[tuple[str, str], ...] = (
@@ -179,12 +230,16 @@ _ALLERGEN_CANONICAL: dict[str, str] = {
 }
 
 _YES_CONFIRM_RE = re.compile(
-    r"^\s*(?:yes|yeah|yep|sure|okay|ok|go ahead|please do|change it|switch it)\b",
+    r"^\s*(?:yes|yeah|yep|sure|okay|ok|go ahead|please do|change it|switch it|switch)\b",
     re.IGNORECASE,
 )
 _NO_DECLINE_RE = re.compile(
-    r"^\s*(?:no|nope|nah|keep it|keep my|don'?t change|dont change|stay)\b",
+    r"^\s*(?:no|nope|nah|not now|no thanks|keep it|keep my|don'?t change|dont change|stay|"
+    r"keep veg|keep non[\s-]?veg|never\s*mind|i meant something else)\b",
     re.IGNORECASE,
+)
+_MEANT_ELSE_RE = re.compile(
+    r"\b(?:i meant something else|something else|never\s*mind)\b", re.IGNORECASE
 )
 
 _EXPLICIT_CONFIRM_RE = re.compile(
@@ -267,6 +322,10 @@ class ExtractedConstraints:
     is_yes: bool = False
     is_no: bool = False
     requested_unmatched_dish: str | None = None
+    explicit_mode_switch: str | None = None
+    requested_dish_diet: str | None = None
+    meant_something_else: bool = False
+    requested_category: str | None = None
 
 
 def extract_constraints_from_text(message: str) -> ExtractedConstraints:
@@ -362,6 +421,22 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
     referenced_indices = _extract_referenced_indices(lowered)
     is_yes = bool(_YES_CONFIRM_RE.search(lowered))
     is_no = bool(_NO_DECLINE_RE.search(lowered))
+    meant_something_else = bool(_MEANT_ELSE_RE.search(lowered))
+
+    explicit_mode_switch: str | None = None
+    if _EXPLICIT_SWITCH_TO_NONVEG_RE.search(lowered):
+        explicit_mode_switch = "nonveg"
+    elif _EXPLICIT_SWITCH_TO_VEG_RE.search(lowered):
+        explicit_mode_switch = "veg"
+
+    requested_dish_diet: str | None = None
+    if explicit_diet_relax and diet_type == "nonveg":
+        requested_dish_diet = "nonveg"
+    elif (
+        (diet_type in ("veg", "jain") or _CLEARLY_VEG_DISH_RE.search(lowered))
+        and not _NONVEG_MEAT_RE.search(lowered)
+    ):
+        requested_dish_diet = "veg"
 
     min_spice: int | None = None
     max_spice: int | None = None
@@ -397,15 +472,32 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
     is_ambiguous = lowered in _AMBIGUOUS_MESSAGES
 
     search_query: str | None = None
+    requested_category: str | None = None
+    if re.search(r"\bbreakfast\b", lowered):
+        requested_category = "breakfast"
+    elif re.search(r"\bchocolate\s+desserts?\b", lowered):
+        requested_category = "desserts"
+        search_query = "chocolate"
+    elif re.search(r"\bdesserts?\b", lowered):
+        requested_category = "desserts"
+
     keywords = (
         "hyderabadi chicken biryani",
         "mysore masala dosa",
         "chocolate brownie",
         "veg hakka noodles",
         "veg dum biryani",
+        "vegetable biryani",
+        "vegetarian biryani",
+        "veg biryani",
         "veg manchurian",
         "paneer biryani",
+        "paneer butter masala",
+        "paneer tikka",
+        "chicken biryani",
         "mutton biryani",
+        "egg biryani",
+        "chicken tikka",
         "butter chicken",
         "chilli paneer",
         "chole bhature",
@@ -431,6 +523,7 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         "rasmalai",
         "fish fry",
         "brownie",
+        "chocolate",
         "biryani",
         "paratha",
         "noodles",
@@ -450,15 +543,24 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         "fish",
         "dal",
     )
-    for keyword in keywords:
-        if keyword in avoid_keywords:
-            continue
-        if re.search(rf"\b{re.escape(keyword)}(?:s|es)?\b", lowered):
-            search_query = keyword
-            break
+    if search_query is None:
+        for keyword in keywords:
+            if keyword in avoid_keywords:
+                continue
+            if re.search(rf"\b{re.escape(keyword)}(?:s|es)?\b", lowered):
+                # Map explicit veg biryani synonyms to "biryani" so DB LIKE matches
+                # real veg biryani names ("Veg Dum Biryani", "Paneer Biryani") with diet=veg.
+                if keyword in ("vegetable biryani", "vegetarian biryani", "veg biryani"):
+                    search_query = "biryani"
+                    diet_type = diet_type or "veg"
+                    requested_dish_diet = "veg"
+                else:
+                    search_query = keyword
+                break
 
     if (
         search_query is None
+        and requested_category is None
         and requested_unmatched_dish
         and requested_unmatched_dish not in avoid_keywords
     ):
@@ -494,4 +596,8 @@ def extract_constraints_from_text(message: str) -> ExtractedConstraints:
         is_yes=is_yes,
         is_no=is_no,
         requested_unmatched_dish=requested_unmatched_dish,
+        explicit_mode_switch=explicit_mode_switch,
+        requested_dish_diet=requested_dish_diet,
+        meant_something_else=meant_something_else,
+        requested_category=requested_category,
     )

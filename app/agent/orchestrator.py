@@ -22,7 +22,7 @@ import logging
 import re
 import uuid
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from app.agent.constraints import (
     ExtractedConstraints,
@@ -33,6 +33,7 @@ from app.agent.provider import (
     AgentPlan,
     AgentProviderError,
     LLMProvider,
+    sanitize_internal_ids,
     strip_markdown_formatting,
 )
 from app.agent.state import (
@@ -143,7 +144,47 @@ def _sanitize_search_query(raw_query: Any, extracted_query: str | None) -> str |
     return cleaned
 
 
-def _dish_to_shortlist_item(dish: DishRead) -> ShortlistItem:
+_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "breakfast": ("dosa", "idli", "vada", "upma", "paratha", "poha", "uttapam"),
+    "desserts": (
+        "brownie",
+        "gulab jamun",
+        "rasmalai",
+        "custard",
+        "chikki",
+        "kheer",
+        "halwa",
+        "cake",
+    ),
+}
+
+
+def _matches_category(dish: DishRead, category: str | None) -> bool:
+    if not category:
+        return True
+    kws = _CATEGORY_KEYWORDS.get(category.lower())
+    if not kws:
+        return True
+    lowered = dish.name.lower()
+    return any(kw in lowered for kw in kws)
+
+
+def _matches_strict_intent(
+    dish: DishRead,
+    *,
+    query: str | None,
+    category: str | None,
+) -> bool:
+    if query and query.strip().lower() not in dish.name.lower():
+        return False
+    return not (category and not _matches_category(dish, category))
+
+
+def _dish_to_shortlist_item(
+    dish: DishRead,
+    *,
+    restaurant_name: str | None = None,
+) -> ShortlistItem:
     return ShortlistItem(
         dish_id=dish.id,
         name=dish.name,
@@ -155,15 +196,18 @@ def _dish_to_shortlist_item(dish: DishRead) -> ShortlistItem:
         allergens=list(dish.allergens),
         prep_minutes=int(dish.prep_minutes),
         rating=float(dish.rating),
+        restaurant_name=restaurant_name,
     )
 
 
-def _dish_to_public_dict(dish: DishRead) -> dict[str, Any]:
+def _dish_to_public_dict(
+    dish: DishRead,
+    *,
+    restaurant_name: str | None = None,
+) -> dict[str, Any]:
     veg_val = dish.veg_type.value if hasattr(dish.veg_type, "value") else str(dish.veg_type)
-    return {
-        "id": dish.id,
+    payload: dict[str, Any] = {
         "name": dish.name,
-        "restaurant_id": dish.restaurant_id,
         "price": int(dish.price),
         "veg_type": veg_val,
         "jain_friendly": bool(dish.jain_friendly),
@@ -172,6 +216,9 @@ def _dish_to_public_dict(dish: DishRead) -> dict[str, Any]:
         "prep_minutes": int(dish.prep_minutes),
         "rating": float(dish.rating),
     }
+    if restaurant_name:
+        payload["restaurant_name"] = restaurant_name
+    return payload
 
 
 def _diet_value(diet: DietType | str | None) -> str | None:
@@ -279,6 +326,120 @@ class TwiggyAgentOrchestrator:
         self.profile_excluded_allergens = canonicalize_allergens(
             list(profile_excluded_allergens or [])
         )
+        self._restaurant_name_cache: dict[str, str] = {}
+
+    def _infer_dish_diet_from_db(self, query: str | None) -> str | None:
+        """Classify a dish query using actual DB veg_type metadata (returns None if ambiguous)."""
+        if not query or not query.strip():
+            return None
+        try:
+            res = self.executor.execute_tool(
+                "search_dishes",
+                {
+                    "query": query.strip(),
+                    "only_open_restaurants": False,
+                    "limit": 30,
+                },
+            )
+        except Exception:
+            return None
+        if not res.get("ok"):
+            return None
+        items = res.get("items") or []
+        if not items:
+            return None
+        veg_types = {
+            str(d.get("veg_type") or "").strip().lower()
+            for d in items
+            if d.get("veg_type")
+        }
+        if veg_types == {"veg"}:
+            return "veg"
+        if veg_types == {"nonveg"}:
+            return "nonveg"
+        return None
+
+    def _search_by_category(
+        self,
+        constraints: ConversationConstraints,
+        *,
+        category: str,
+        search_query: str | None = None,
+        sort_by: str = "rating",
+        tool_trace: list[str],
+    ) -> list[DishRead]:
+        """Search strictly within real dishes belonging to a category (breakfast/desserts)."""
+        keywords = _CATEGORY_KEYWORDS.get(category.lower(), ())
+        if not keywords:
+            return []
+        pool_by_id: dict[str, DishRead] = {}
+        query_terms = [search_query] if search_query else list(keywords)
+        for term in query_terms:
+            if not term:
+                continue
+            args: dict[str, Any] = {
+                "query": term,
+                "only_open_restaurants": True,
+                "sort_by": sort_by,
+                "limit": 30,
+            }
+            if constraints.city:
+                args["city"] = constraints.city
+            if constraints.diet_type:
+                args["diet_type"] = constraints.diet_type
+            if constraints.excluded_allergens:
+                args["excluded_allergens"] = constraints.excluded_allergens
+            if constraints.budget:
+                args["max_price"] = constraints.budget
+            if constraints.min_spice_level is not None:
+                args["min_spice_level"] = constraints.min_spice_level
+            if constraints.max_spice_level is not None:
+                args["max_spice_level"] = constraints.max_spice_level
+            res = self.executor.execute_tool("search_dishes", args)
+            tool_trace.append("search_dishes")
+            if res.get("ok"):
+                for raw in res.get("items", []):
+                    dish = DishRead.model_validate(raw)
+                    if _matches_strict_intent(dish, query=search_query, category=category):
+                        pool_by_id.setdefault(dish.id, dish)
+        pool = list(pool_by_id.values())
+        pool.sort(
+            key=lambda d: (d.price, -d.rating, d.id)
+            if sort_by == "price_asc"
+            else (-d.rating, d.price, d.id)
+        )
+        return _select_diverse_dishes(
+            pool,
+            rejected_ids=set(constraints.rejected_dish_ids),
+            rejected_keywords=constraints.rejected_keywords,
+            limit=5,
+        )
+
+    def _resolve_restaurant_names(self, restaurant_ids: Sequence[str]) -> dict[str, str]:
+        """Resolve real restaurant names via existing MCP tool without fabricating values."""
+        resolved: dict[str, str] = {}
+        for raw_id in dict.fromkeys(rid for rid in restaurant_ids if rid):
+            rid = raw_id.strip().upper()
+            if not rid:
+                continue
+            if rid in self._restaurant_name_cache:
+                resolved[rid] = self._restaurant_name_cache[rid]
+                continue
+            try:
+                res = self.executor.execute_tool(
+                    "get_restaurant_details",
+                    {"restaurant_id": raw_id},
+                )
+            except Exception:
+                continue
+            if res.get("ok"):
+                rest_data = res.get("restaurant")
+                if isinstance(rest_data, dict):
+                    name = str(rest_data.get("name") or "").strip()
+                    if name:
+                        self._restaurant_name_cache[rid] = name
+                        resolved[rid] = name
+        return resolved
 
     def handle_message(self, payload: ChatRequest, *, session_id: str) -> ChatResponse:
         """Process one user chat turn safely through MCP tools."""
@@ -319,7 +480,164 @@ class TwiggyAgentOrchestrator:
         orig_ctx_diet = ctx.default_diet_type
         orig_ctx_allergens = list(ctx.default_excluded_allergens)
         try:
-            # 3. Check pending saved-profile diet override confirmation BEFORE changing diet.
+            # 3A. Handle pending Veg/Non-Veg exploration mode switch FIRST.
+            # Unrelated new requests cleanly clear any stale pending confirmation!
+            mode_reply = self._handle_pending_mode_switch(
+                state.constraints,
+                extracted,
+                payload,
+                conversation_id=conversation_id,
+                session_id=session_id,
+                state=state,
+                ctx=ctx,
+                tool_trace=tool_trace,
+                safety_notes=safety_notes,
+            )
+            if mode_reply is not None:
+                return mode_reply
+
+            # Sync explicit frontend toggle when provided (after checking pending confirmation).
+            if payload.explore_mode in ("veg", "nonveg"):
+                state.constraints.explore_mode = payload.explore_mode
+                if payload.explore_mode == "veg":
+                    # Veg exploration mode searches vegetarian (or Jain if saved profile is Jain).
+                    if state.constraints.diet_type not in ("veg", "jain"):
+                        state.constraints.diet_type = (
+                            "jain" if state.constraints.profile_diet_type == "jain" else "veg"
+                        )
+                elif (
+                    (
+                        state.constraints.profile_diet_type not in ("veg", "jain")
+                        or state.constraints.profile_diet_override_confirmed
+                    )
+                    and state.constraints.diet_type == "veg"
+                    and not extracted.diet_type
+                ):
+                    # Non-Veg exploration mode allows all dishes when no saved veg/jain blocks it.
+                    state.constraints.diet_type = None
+
+            # 3B. Check explicit mode-switch commands ("Switch to Non-Veg", "Switch to Veg").
+            if extracted.explicit_mode_switch is not None:
+                target_mode = extracted.explicit_mode_switch
+                profile_is_strict = (
+                    state.constraints.profile_diet_type in ("veg", "jain")
+                    and not state.constraints.profile_diet_override_confirmed
+                )
+                if target_mode == "nonveg" and profile_is_strict:
+                    # Saved vegetarian/Jain profile -> ask confirmation before overriding!
+                    diet_label = (
+                        "vegetarian"
+                        if state.constraints.profile_diet_type == "veg"
+                        else str(state.constraints.profile_diet_type)
+                    )
+                    state.constraints.pending_diet_override = "nonveg"
+                    state.constraints.pending_mode_switch = {
+                        "target_mode": "nonveg",
+                        "original_query": payload.message,
+                        "reason": "profile_conflict",
+                        "requires_profile_confirm": True,
+                    }
+                    msg = (
+                        f"You currently have {diet_label} saved as your dietary preference. "
+                        "Would you like me to switch to Non-Veg mode for this conversation?"
+                    )
+                    qs = ["Yes, switch to Non-Veg", f"No, keep {diet_label}"]
+                    state.add_message("user", payload.message)
+                    state.add_message("assistant", msg)
+                    state.constraints.last_pending_questions = qs
+                    ctx.default_diet_type = state.constraints.diet_type
+                    ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+                    cart_summary = self._fetch_cart_summary(tool_trace)
+                    has_provider = bool(self.provider and self.provider.is_available())
+                    return self._build_response(
+                        conversation_id=conversation_id,
+                        session_id=session_id,
+                        mode="agent" if has_provider else "deterministic_fallback",
+                        agent_ready=has_provider,
+                        assistant_message=msg,
+                        recommendations=[],
+                        clarifying_questions=qs,
+                        safety_notes=self._append_active_constraint_notes(
+                            safety_notes, state.constraints
+                        ),
+                        cart=cart_summary,
+                        order_preview=None,
+                        requires_confirmation=state.constraints.awaiting_confirmation,
+                        tool_trace=tool_trace,
+                        constraints=state.constraints,
+                    )
+
+                state.constraints.explore_mode = target_mode
+                state.constraints.pending_mode_switch = None
+                if target_mode == "veg":
+                    state.constraints.diet_type = (
+                        "jain" if state.constraints.profile_diet_type == "jain" else "veg"
+                    )
+                else:
+                    state.constraints.diet_type = None
+                ctx.default_diet_type = state.constraints.diet_type
+                ctx.default_excluded_allergens = list(state.constraints.excluded_allergens)
+                # If the message is purely a switch command (no dish/cuisine/mood), reply warmly!
+                if not (
+                    extracted.search_query
+                    or extracted.cuisine
+                    or extracted.mood
+                    or extracted.wants_surprise
+                ):
+                    label = "Non-Veg" if target_mode == "nonveg" else "Veg"
+                    msg = (
+                        f"Switched to {label} mode! "
+                        "Your existing cart items and allergies stay untouched. "
+                        f"What {label.lower()} dishes are you in the mood for?"
+                    )
+                    recs = self._search_diverse_dishes(
+                        state.constraints,
+                        search_query=None,
+                        sort_by="rating",
+                        tool_trace=tool_trace,
+                    )
+                    if recs:
+                        state.constraints.last_recommendations = [
+                            _dish_to_shortlist_item(d) for d in recs
+                        ]
+                    state.add_message("user", payload.message)
+                    state.add_message("assistant", msg)
+                    cart_summary = self._fetch_cart_summary(tool_trace)
+                    has_provider = bool(self.provider and self.provider.is_available())
+                    return self._build_response(
+                        conversation_id=conversation_id,
+                        session_id=session_id,
+                        mode="agent" if has_provider else "deterministic_fallback",
+                        agent_ready=has_provider,
+                        assistant_message=msg,
+                        recommendations=recs,
+                        clarifying_questions=[],
+                        safety_notes=self._append_active_constraint_notes(
+                            safety_notes, state.constraints
+                        ),
+                        cart=cart_summary,
+                        order_preview=None,
+                        requires_confirmation=state.constraints.awaiting_confirmation,
+                        tool_trace=tool_trace,
+                        constraints=state.constraints,
+                    )
+
+            # 3C. Veg <-> Non-Veg dish conflict prompt when explore_mode is active.
+            conflict_reply = self._check_explore_mode_dish_conflict(
+                state.constraints,
+                extracted,
+                payload,
+                conversation_id=conversation_id,
+                session_id=session_id,
+                state=state,
+                ctx=ctx,
+                tool_trace=tool_trace,
+                safety_notes=safety_notes,
+            )
+            if conflict_reply is not None:
+                return conflict_reply
+
+            # 3D. Check pending saved-profile diet override confirmation BEFORE changing diet.
             pending_reply = self._handle_pending_diet_override(
                 state.constraints,
                 extracted,
@@ -378,21 +696,35 @@ class TwiggyAgentOrchestrator:
                     state.constraints.pending_diet_override = None
 
             # 5. Apply topic switch / rejections / "make it cheaper" BEFORE planning.
-            if extracted.topic_switch:
-                if extracted.cuisine:
+            if extracted.wants_surprise and not (
+                extracted.search_query or extracted.requested_category
+            ):
+                state.constraints.last_search_query = None
+                state.constraints.last_requested_category = None
+                state.constraints.cuisine = None
+            elif extracted.topic_switch:
+                if extracted.search_query or extracted.requested_category:
+                    state.constraints.last_search_query = extracted.search_query
+                    state.constraints.last_requested_category = extracted.requested_category
+                    state.constraints.cuisine = extracted.cuisine
+                elif extracted.cuisine:
                     state.constraints.cuisine = extracted.cuisine
                     state.constraints.last_search_query = None
-                elif extracted.search_query:
-                    state.constraints.cuisine = None
-                    state.constraints.last_search_query = extracted.search_query
+                    state.constraints.last_requested_category = None
                 elif extracted.mood == "sweet":
                     state.constraints.cuisine = "Desserts"
                     state.constraints.last_search_query = None
+                    state.constraints.last_requested_category = "desserts"
                 elif extracted.mood == "light":
                     state.constraints.cuisine = "Healthy"
                     state.constraints.last_search_query = None
+                    state.constraints.last_requested_category = None
                 state.constraints.current_topic = (
-                    extracted.cuisine or extracted.search_query or extracted.mood or "discovery"
+                    extracted.requested_category
+                    or extracted.search_query
+                    or extracted.cuisine
+                    or extracted.mood
+                    or "discovery"
                 )
 
             if extracted.avoid_keywords:
@@ -439,8 +771,13 @@ class TwiggyAgentOrchestrator:
                 state.constraints.food_mood = extracted.mood
             if extracted.search_query:
                 state.constraints.last_search_query = extracted.search_query
+                state.constraints.last_requested_category = extracted.requested_category
+            elif extracted.requested_category:
+                state.constraints.last_requested_category = extracted.requested_category
+                state.constraints.last_search_query = None
             elif extracted.cuisine and not extracted.search_query:
                 state.constraints.last_search_query = None
+                state.constraints.last_requested_category = None
 
             # Sync executor defaults so every MCP tool call inherits authoritative constraints.
             ctx.default_diet_type = state.constraints.diet_type
@@ -500,6 +837,265 @@ class TwiggyAgentOrchestrator:
         finally:
             ctx.default_diet_type = orig_ctx_diet
             ctx.default_excluded_allergens = orig_ctx_allergens
+
+    def _handle_pending_mode_switch(
+        self,
+        constraints: ConversationConstraints,
+        extracted: ExtractedConstraints,
+        payload: ChatRequest,
+        *,
+        conversation_id: str,
+        session_id: str,
+        state: Any,
+        ctx: Any,
+        tool_trace: list[str],
+        safety_notes: list[str],
+    ) -> ChatResponse | None:
+        pending = constraints.pending_mode_switch
+        if not pending:
+            return None
+
+        target_mode = str(pending.get("target_mode") or "")
+        orig_query = str(pending.get("original_query") or "").strip()
+        requires_profile_confirm = bool(pending.get("requires_profile_confirm"))
+        has_provider = bool(self.provider and self.provider.is_available())
+
+        if extracted.is_yes and not extracted.meant_something_else:
+            constraints.pending_mode_switch = None
+            constraints.pending_diet_override = None
+            constraints.explore_mode = target_mode
+            if target_mode == "nonveg":
+                if requires_profile_confirm:
+                    constraints.profile_diet_override_confirmed = True
+                constraints.diet_type = "nonveg"
+                safety_notes.append(
+                    "Switched conversation to Non-Veg mode "
+                    "(cart items and allergen exclusions remain untouched)."
+                )
+            else:
+                constraints.diet_type = (
+                    "jain" if constraints.profile_diet_type == "jain" else "veg"
+                )
+                safety_notes.append(
+                    "Switched conversation to Veg mode "
+                    "(cart items and allergen exclusions remain untouched)."
+                )
+
+            ctx.default_diet_type = constraints.diet_type
+            ctx.default_excluded_allergens = list(constraints.excluded_allergens)
+
+            # Replay the original dish request so the user gets their exact requested dishes!
+            replay_extracted = (
+                extract_constraints_from_text(orig_query) if orig_query else extracted
+            )
+            replay_query = replay_extracted.search_query or constraints.last_search_query
+            replay_category = (
+                replay_extracted.requested_category or constraints.last_requested_category
+            )
+            if replay_query:
+                constraints.last_search_query = replay_query
+            if replay_category:
+                constraints.last_requested_category = replay_category
+            if replay_category:
+                recs = self._search_by_category(
+                    constraints,
+                    category=replay_category,
+                    search_query=replay_query,
+                    sort_by="rating",
+                    tool_trace=tool_trace,
+                )
+            else:
+                recs = self._search_diverse_dishes(
+                    constraints,
+                    search_query=replay_query,
+                    sort_by="rating",
+                    tool_trace=tool_trace,
+                )
+                if replay_query:
+                    recs = [
+                        d
+                        for d in recs
+                        if _matches_strict_intent(d, query=replay_query, category=replay_category)
+                    ]
+            label = "Non-Veg" if target_mode == "nonveg" else "Veg"
+            if recs:
+                constraints.last_recommendations = [_dish_to_shortlist_item(d) for d in recs]
+                msg = (
+                    f"Done! I've switched to {label} mode and kept your other preferences "
+                    f"and existing cart intact. Here are matching options for "
+                    f"{replay_query or 'your request'}!"
+                )
+            else:
+                msg = (
+                    f"Switched to {label} mode! "
+                    + self._build_no_match_message(constraints, replay_query)
+                )
+            state.add_message("user", payload.message)
+            state.add_message("assistant", msg)
+            constraints.last_pending_questions = []
+            cart_summary = self._fetch_cart_summary(tool_trace)
+            return self._build_response(
+                conversation_id=conversation_id,
+                session_id=session_id,
+                mode="agent" if has_provider else "deterministic_fallback",
+                agent_ready=has_provider,
+                assistant_message=msg,
+                recommendations=recs,
+                clarifying_questions=[],
+                safety_notes=self._append_active_constraint_notes(safety_notes, constraints),
+                cart=cart_summary,
+                order_preview=None,
+                requires_confirmation=constraints.awaiting_confirmation,
+                tool_trace=tool_trace,
+                constraints=constraints,
+            )
+
+        if extracted.is_no or extracted.meant_something_else:
+            current_mode = constraints.explore_mode or (
+                "veg" if target_mode == "nonveg" else "nonveg"
+            )
+            constraints.pending_mode_switch = None
+            constraints.pending_diet_override = None
+            if current_mode == "veg":
+                msg = (
+                    "No problem! Would you like to continue with vegetarian recommendations, "
+                    "or change your food requirements?"
+                )
+                qs = ["Vegetarian biryani", "Surprise me in Veg mode"]
+            else:
+                dish_phrase = str(pending.get("dish_phrase") or "").strip()
+                if dish_phrase:
+                    msg = (
+                        f"No problem! {dish_phrase.capitalize()} is vegetarian, so I've kept "
+                        "Non-Veg mode selected. Would you like another non-vegetarian dish, "
+                        "or would you like to change your requirements?"
+                    )
+                else:
+                    msg = (
+                        "No problem! Would you like to continue with Non-Veg recommendations, "
+                        "or change your food requirements?"
+                    )
+                qs = ["Show me chicken biryani", "Surprise me in Non-Veg mode"]
+            state.add_message("user", payload.message)
+            state.add_message("assistant", msg)
+            constraints.last_pending_questions = qs
+            cart_summary = self._fetch_cart_summary(tool_trace)
+            return self._build_response(
+                conversation_id=conversation_id,
+                session_id=session_id,
+                mode="agent" if has_provider else "deterministic_fallback",
+                agent_ready=has_provider,
+                assistant_message=msg,
+                recommendations=[],
+                clarifying_questions=qs,
+                safety_notes=self._append_active_constraint_notes(safety_notes, constraints),
+                cart=cart_summary,
+                order_preview=None,
+                requires_confirmation=constraints.awaiting_confirmation,
+                tool_trace=tool_trace,
+                constraints=constraints,
+            )
+
+        # Unrelated new message -> clear stale pending confirmation so it never hijacks the topic!
+        constraints.pending_mode_switch = None
+        constraints.pending_diet_override = None
+        return None
+
+    def _check_explore_mode_dish_conflict(
+        self,
+        constraints: ConversationConstraints,
+        extracted: ExtractedConstraints,
+        payload: ChatRequest,
+        *,
+        conversation_id: str,
+        session_id: str,
+        state: Any,
+        ctx: Any,
+        tool_trace: list[str],
+        safety_notes: list[str],
+    ) -> ChatResponse | None:
+        if payload.explore_mode not in ("veg", "nonveg") and constraints.explore_mode is None:
+            return None
+        active_mode = constraints.explore_mode
+        if not active_mode:
+            return None
+        # Don't trigger mode switch on pure ambiguous/comparison/ordinal/surprise queries.
+        if extracted.referenced_indices or extracted.wants_compare or extracted.wants_surprise:
+            return None
+        dish_diet = extracted.requested_dish_diet
+        if dish_diet is None and extracted.search_query:
+            dish_diet = self._infer_dish_diet_from_db(extracted.search_query)
+        if not dish_diet or dish_diet == active_mode:
+            return None
+
+        dish_phrase = extracted.search_query or (
+            "a non-vegetarian dish" if dish_diet == "nonveg" else "a vegetarian dish"
+        )
+        has_provider = bool(self.provider and self.provider.is_available())
+        requires_profile = (
+            dish_diet == "nonveg"
+            and constraints.profile_diet_type in ("veg", "jain")
+            and not constraints.profile_diet_override_confirmed
+        )
+
+        # Preserve city/budget/allergen/spice/dish preferences while awaiting confirmation.
+        state.constraints = merge_constraints(
+            constraints,
+            city=extracted.city or payload.city,
+            delivery_address=payload.delivery_address,
+            excluded_allergens=canonicalize_allergens(
+                [*payload.excluded_allergens, *extracted.excluded_allergens]
+            ),
+            budget=payload.max_price or extracted.budget,
+            min_spice_level=extracted.min_spice_level,
+            max_spice_level=extracted.max_spice_level,
+        )
+        constraints = state.constraints
+        if extracted.search_query:
+            constraints.last_search_query = extracted.search_query
+        if extracted.requested_category:
+            constraints.last_requested_category = extracted.requested_category
+        constraints.pending_mode_switch = {
+            "target_mode": dish_diet,
+            "original_query": payload.message,
+            "dish_phrase": dish_phrase,
+            "reason": "dish_conflict",
+            "requires_profile_confirm": requires_profile,
+        }
+        if dish_diet == "nonveg":
+            msg = (
+                f"You're currently exploring vegetarian dishes, but {dish_phrase} is "
+                "non-vegetarian. Would you like me to switch to Non-Veg mode?"
+            )
+            qs = ["Yes, switch to Non-Veg", "No, keep Veg"]
+        else:
+            msg = (
+                f"{dish_phrase.capitalize()} sounds delicious! You're currently exploring "
+                "Non-Veg dishes. Would you like me to switch to Veg mode?"
+            )
+            qs = ["Yes, switch to Veg", "No, keep Non-Veg"]
+
+        state.add_message("user", payload.message)
+        state.add_message("assistant", msg)
+        constraints.last_pending_questions = qs
+        ctx.default_diet_type = constraints.diet_type
+        ctx.default_excluded_allergens = list(constraints.excluded_allergens)
+        cart_summary = self._fetch_cart_summary(tool_trace)
+        return self._build_response(
+            conversation_id=conversation_id,
+            session_id=session_id,
+            mode="agent" if has_provider else "deterministic_fallback",
+            agent_ready=has_provider,
+            assistant_message=msg,
+            recommendations=[],
+            clarifying_questions=qs,
+            safety_notes=self._append_active_constraint_notes(safety_notes, constraints),
+            cart=cart_summary,
+            order_preview=None,
+            requires_confirmation=constraints.awaiting_confirmation,
+            tool_trace=tool_trace,
+            constraints=constraints,
+        )
 
     def _handle_pending_diet_override(
         self,
@@ -597,6 +1193,16 @@ class TwiggyAgentOrchestrator:
         constraints: ConversationConstraints = state.constraints
         mode = "deterministic_fallback"
         agent_ready = False
+        effective_query = extracted.search_query or (
+            None
+            if (extracted.wants_surprise or extracted.requested_category)
+            else constraints.last_search_query
+        )
+        effective_category = extracted.requested_category or (
+            None
+            if (extracted.wants_surprise or extracted.search_query)
+            else constraints.last_requested_category
+        )
 
         plan: AgentPlan | None = None
         if self.provider is not None and self.provider.is_available():
@@ -691,20 +1297,28 @@ class TwiggyAgentOrchestrator:
                     tool_trace,
                     restaurant_ids=[item.restaurant_id for item in referenced_shortlist],
                 )
+                ref_names = self._resolve_restaurant_names(
+                    [item.restaurant_id for item in referenced_shortlist]
+                )
+                ref_dicts: list[dict[str, Any]] = []
+                for idx, item in enumerate(referenced_shortlist, start=1):
+                    d = item.to_public_dict(idx)
+                    rname = ref_names.get(item.restaurant_id.upper())
+                    if rname:
+                        d["restaurant_name"] = rname
+                    ref_dicts.append(d)
                 assistant_message = self._compose_grounded_reply(
                     user_message=payload.message,
                     intent="compare" if is_compare else "inspect_dish",
                     constraints=constraints,
                     recommendations=[],
-                    referenced_dishes=[
-                        item.to_public_dict(i)
-                        for i, item in enumerate(referenced_shortlist, start=1)
-                    ],
+                    referenced_dishes=ref_dicts,
                     history=[],
                     order_confirmed=False,
                     fallback_text=self._build_reference_reply(
                         referenced_shortlist,
                         compare=is_compare,
+                        restaurant_names=ref_names,
                     ),
                 )
             # Short-circuit: polite non-food chitchat.
@@ -726,7 +1340,7 @@ class TwiggyAgentOrchestrator:
                         call.name,
                         dict(call.arguments),
                         constraints,
-                        search_query=extracted.search_query,
+                        search_query=effective_query,
                         user_explicit_confirm=extracted.explicit_confirm,
                         user_explicit_hv_confirm=extracted.explicit_high_value_confirm,
                     )
@@ -774,6 +1388,16 @@ class TwiggyAgentOrchestrator:
 
                     if call.name in ("search_dishes", "get_menu"):
                         pool = [DishRead.model_validate(d) for d in result.get("items", [])]
+                        if effective_query or effective_category:
+                            pool = [
+                                d
+                                for d in pool
+                                if _matches_strict_intent(
+                                    d,
+                                    query=effective_query,
+                                    category=effective_category,
+                                )
+                            ]
                         recommendations = _select_diverse_dishes(
                             pool,
                             rejected_ids=set(constraints.rejected_dish_ids),
@@ -800,12 +1424,26 @@ class TwiggyAgentOrchestrator:
                         constraints.awaiting_high_value_confirmation = False
                         order_confirmed_ok = order_data.get("status") == "confirmed"
 
-                # If user asked for a cuisine category (e.g., "desserts", "healthy") with no
-                # literal dish query, enrich via search_restaurants -> search_dishes!
+                # Strict category search (e.g., breakfast/desserts) or cuisine enrichment ONLY
+                # when no specific dish query is active (never overwrite strict dish matches!).
                 effective_cuisine = extracted.cuisine or llm_c.cuisine
                 if (
+                    effective_category
+                    and not order_preview
+                    and not order_confirmed_ok
+                ):
+                    cat_recs = self._search_by_category(
+                        constraints,
+                        category=effective_category,
+                        search_query=effective_query,
+                        sort_by="price_asc" if extracted.wants_cheaper else "rating",
+                        tool_trace=tool_trace,
+                    )
+                    recommendations = cat_recs
+                elif (
                     effective_cuisine
-                    and not extracted.search_query
+                    and not effective_query
+                    and not effective_category
                     and not order_preview
                     and not order_confirmed_ok
                 ):
@@ -869,10 +1507,10 @@ class TwiggyAgentOrchestrator:
                         constraints=constraints,
                         recommendations=[],
                         referenced_dishes=[],
-                        history=state.history[:-1],
+                        history=[],
                         order_confirmed=False,
                         fallback_text=self._build_no_match_message(
-                            constraints, extracted.search_query
+                            constraints, effective_query or effective_category
                         ),
                     )
                     if not clarifying_questions:
@@ -917,9 +1555,13 @@ class TwiggyAgentOrchestrator:
                 recommendations = self._load_dishes_by_ids(
                     [item.dish_id for item in referenced_shortlist], tool_trace
                 )
+                ref_names = self._resolve_restaurant_names(
+                    [item.restaurant_id for item in referenced_shortlist]
+                )
                 assistant_message = self._build_reference_reply(
                     referenced_shortlist,
                     compare=extracted.wants_compare or len(referenced_shortlist) > 1,
+                    restaurant_names=ref_names,
                 )
             else:
                 (
@@ -936,13 +1578,23 @@ class TwiggyAgentOrchestrator:
 
         # Save the latest shortlist for follow-up references ("the second one", "compare 1 & 3").
         if recommendations and not referenced_shortlist:
-            constraints.last_recommendations = [_dish_to_shortlist_item(d) for d in recommendations]
+            rec_names = self._resolve_restaurant_names([d.restaurant_id for d in recommendations])
+            constraints.last_recommendations = [
+                _dish_to_shortlist_item(
+                    d,
+                    restaurant_name=rec_names.get(d.restaurant_id.upper()),
+                )
+                for d in recommendations
+            ]
         constraints.last_pending_questions = list(clarifying_questions[:3])
 
         # Always fetch validated cart state through MCP tool.
         cart_summary = self._fetch_cart_summary(tool_trace)
 
-        assistant_message = strip_markdown_formatting(assistant_message)
+        assistant_message = sanitize_internal_ids(
+            strip_markdown_formatting(assistant_message),
+            self._restaurant_name_cache,
+        )
         state.add_message("assistant", assistant_message)
 
         return self._build_response(
@@ -950,7 +1602,7 @@ class TwiggyAgentOrchestrator:
             session_id=session_id,
             mode=mode,
             agent_ready=agent_ready,
-            assistant_message=assistant_message,
+            assistant_message=sanitize_internal_ids(assistant_message),
             recommendations=recommendations,
             clarifying_questions=clarifying_questions,
             safety_notes=self._append_active_constraint_notes(safety_notes, constraints),
@@ -978,26 +1630,40 @@ class TwiggyAgentOrchestrator:
             return fallback_text
         constraints_snap = constraints.to_llm_context_dict()
         is_reference_intent = intent in ("inspect_dish", "compare") and bool(referenced_dishes)
-        if is_reference_intent:
-            # Strip full shortlist so the synthesizer sees ONLY the exact resolved dish(es).
+        is_zero_match = not recommendations and not referenced_dishes and not order_confirmed
+        rec_names = self._resolve_restaurant_names(
+            [
+                *[d.restaurant_id for d in recommendations],
+                *[str(d.get("restaurant_id") or "") for d in referenced_dishes],
+            ]
+        )
+        if is_reference_intent or is_zero_match:
+            # Strip full shortlist so the synthesizer cannot leak unrelated prior dishes.
             constraints_snap.pop("last_recommendations", None)
+
+        synth_referenced = [
+            {k: v for k, v in item.items() if k != "restaurant_id"}
+            for item in referenced_dishes
+        ]
+        synth_verified = [
+            _dish_to_public_dict(d, restaurant_name=rec_names.get(d.restaurant_id.upper()))
+            for d in recommendations
+        ]
 
         synthesized = self.provider.synthesize_reply(
             user_message=user_message,
             intent=intent,
             constraints_snapshot=constraints_snap,
-            verified_dishes=[]
-            if is_reference_intent
-            else [_dish_to_public_dict(d) for d in recommendations],
-            referenced_dishes=referenced_dishes,
+            verified_dishes=[] if is_reference_intent else synth_verified,
+            referenced_dishes=synth_referenced,
             history=[]
-            if is_reference_intent
+            if (is_reference_intent or is_zero_match)
             else [{"role": m.role, "content": m.content} for m in history],
             order_confirmed=order_confirmed,
         )
         if not synthesized:
             return fallback_text
-        cleaned = strip_markdown_formatting(synthesized)
+        cleaned = sanitize_internal_ids(strip_markdown_formatting(synthesized), rec_names)
         if not cleaned:
             return fallback_text
         # Never allow false order confirmation claims from synthesis either.
@@ -1009,10 +1675,21 @@ class TwiggyAgentOrchestrator:
             or "order has been confirmed" in lowered
         ):
             return fallback_text
+        # Strict zero-match isolation: never mention unrelated prior shortlist dishes/restaurants.
+        if is_zero_match:
+            user_lower = user_message.lower()
+            for prior in constraints.last_recommendations:
+                prior_base = _normalize_base_dish_name(prior.name)
+                if prior_base and prior_base not in user_lower and prior_base in lowered:
+                    return fallback_text
+                if prior.restaurant_name:
+                    prior_rest = prior.restaurant_name.strip().lower()
+                    if prior_rest and prior_rest not in user_lower and prior_rest in lowered:
+                        return fallback_text
         # Strict ordinal consistency guard: on inspect/compare turns, the reply MUST name
         # every resolved referenced dish and MUST NOT mention any non-referenced shortlist dish.
         if is_reference_intent:
-            ref_ids = {str(d["dish_id"]) for d in referenced_dishes}
+            ref_ids = {str(d["dish_id"]) for d in referenced_dishes if d.get("dish_id")}
             ref_bases = {_normalize_base_dish_name(str(d["name"])) for d in referenced_dishes}
             if not all(base in lowered for base in ref_bases):
                 return fallback_text
@@ -1294,21 +1971,52 @@ class TwiggyAgentOrchestrator:
             )
 
         sort_by = "price_asc" if extracted.wants_cheaper else "rating"
+        effective_query = extracted.search_query or (
+            None
+            if (extracted.wants_surprise or extracted.requested_category)
+            else constraints.last_search_query
+        )
+        effective_category = extracted.requested_category or (
+            None
+            if (extracted.wants_surprise or extracted.search_query)
+            else constraints.last_requested_category
+        )
         recs: list[DishRead] = []
-        if extracted.cuisine and not extracted.search_query:
-            recs = self._search_by_cuisine(
+        if effective_category:
+            recs = self._search_by_category(
                 constraints,
-                cuisine=extracted.cuisine,
+                category=effective_category,
+                search_query=effective_query,
                 sort_by=sort_by,
                 tool_trace=tool_trace,
             )
-        if not recs:
+        elif effective_query:
             recs = self._search_diverse_dishes(
                 constraints,
-                search_query=extracted.search_query,
+                search_query=effective_query,
                 sort_by=sort_by,
                 tool_trace=tool_trace,
             )
+            recs = [
+                d
+                for d in recs
+                if _matches_strict_intent(d, query=effective_query, category=None)
+            ]
+        else:
+            if extracted.cuisine:
+                recs = self._search_by_cuisine(
+                    constraints,
+                    cuisine=extracted.cuisine,
+                    sort_by=sort_by,
+                    tool_trace=tool_trace,
+                )
+            if not recs:
+                recs = self._search_diverse_dishes(
+                    constraints,
+                    search_query=None,
+                    sort_by=sort_by,
+                    tool_trace=tool_trace,
+                )
 
         questions = []
         if not constraints.city:
@@ -1316,7 +2024,7 @@ class TwiggyAgentOrchestrator:
 
         if not recs:
             return (
-                self._build_no_match_message(constraints, extracted.search_query),
+                self._build_no_match_message(constraints, effective_query or effective_category),
                 [],
                 questions or self._build_smart_questions(constraints, zero_match=True),
                 False,
@@ -1355,7 +2063,32 @@ class TwiggyAgentOrchestrator:
 
         count = len(recs)
         label = "option" if count == 1 else "options"
-        if extracted.wants_cheaper:
+        mood = extracted.mood
+        if mood == "happy":
+            opener = (
+                f"That's lovely! Let's celebrate with something special — "
+                f"here are {count} delicious {label}"
+            )
+        elif mood == "sad":
+            opener = (
+                f"Aww, let's find something comforting for you — "
+                f"here are {count} warm, familiar {label}"
+            )
+        elif mood == "period":
+            opener = (
+                f"Take it easy — here are {count} comforting, easy-to-eat {label} "
+                "picked around your preferences"
+            )
+        elif mood == "gym":
+            opener = (
+                f"Gym mode! Exact protein grams aren't listed in our menu data yet, "
+                f"so here are {count} heartier {label}"
+            )
+        elif mood == "adventurous":
+            opener = f"Love the adventurous spirit! Here are {count} flavourful {label} to try"
+        elif mood == "tired":
+            opener = f"Long day? Here are {count} easy, satisfying {label} ready without the fuss"
+        elif extracted.wants_cheaper:
             opener = f"Found {count} more affordable {label}"
         elif extracted.rejects_previous:
             opener = f"No worries — here are {count} fresh {label}"
@@ -1372,18 +2105,26 @@ class TwiggyAgentOrchestrator:
         )
 
     @staticmethod
-    def _build_reference_reply(items: Sequence[ShortlistItem], *, compare: bool) -> str:
+    def _build_reference_reply(
+        items: Sequence[ShortlistItem],
+        *,
+        compare: bool,
+        restaurant_names: dict[str, str] | None = None,
+    ) -> str:
         if not items:
             return "I don't have a recent shortlist to reference yet — tell me what you're craving!"
+        names = restaurant_names or {}
         if compare and len(items) >= 2:
             lines = ["Here's how they compare:"]
             for item in items:
+                rname = item.restaurant_name or names.get(item.restaurant_id.upper())
+                from_tag = f" from {rname}" if rname else ""
                 jain_tag = " · Jain-friendly" if item.jain_friendly else ""
                 allergen_tag = (
                     f" · contains {', '.join(item.allergens)}" if item.allergens else ""
                 )
                 lines.append(
-                    f"• {item.name} — ₹{item.price}, {item.veg_type}{jain_tag}, "
+                    f"• {item.name}{from_tag} — ₹{item.price}, {item.veg_type}{jain_tag}, "
                     f"spice {item.spice_level}/5, {item.prep_minutes}m, "
                     f"{item.rating:.1f}★{allergen_tag}"
                 )
@@ -1395,12 +2136,14 @@ class TwiggyAgentOrchestrator:
             )
             return "\n".join(lines)
         item = items[0]
+        rname = item.restaurant_name or names.get(item.restaurant_id.upper())
+        from_tag = f" from {rname}" if rname else ""
         jain_tag = ", Jain-friendly" if item.jain_friendly else ""
         allergen_note = (
             f" Declared allergens: {', '.join(item.allergens)}." if item.allergens else ""
         )
         return (
-            f"That's {item.name} — ₹{item.price} ({item.veg_type}{jain_tag}), "
+            f"That's {item.name}{from_tag} — ₹{item.price} ({item.veg_type}{jain_tag}), "
             f"spice level {item.spice_level}/5, ready in about {item.prep_minutes} mins, "
             f"rated {item.rating:.1f}★.{allergen_note} Would you like to add it to your cart?"
         )
@@ -1488,18 +2231,29 @@ class TwiggyAgentOrchestrator:
         tool_trace: list[str],
         constraints: ConversationConstraints,
     ) -> ChatResponse:
+        explore_mode: Literal["veg", "nonveg"] | None = None
+        if constraints.explore_mode == "veg":
+            explore_mode = "veg"
+        elif constraints.explore_mode == "nonveg":
+            explore_mode = "nonveg"
         return ChatResponse(
             conversation_id=conversation_id,
             session_id=session_id,
             mode=mode,
             agent_ready=agent_ready,
-            assistant_message=assistant_message,
+            assistant_message=sanitize_internal_ids(assistant_message),
             recommendations=recommendations,
             clarifying_questions=clarifying_questions,
             safety_notes=safety_notes,
             cart=cart,
             order_preview=order_preview,
             requires_confirmation=requires_confirmation,
+            explore_mode=explore_mode,
+            pending_mode_switch=(
+                dict(constraints.pending_mode_switch)
+                if constraints.pending_mode_switch
+                else None
+            ),
             tool_trace=tool_trace,
             active_constraints=constraints.to_public_dict(),
             safety_disclaimer=DIETARY_SAFETY_DISCLAIMER,

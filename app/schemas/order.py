@@ -85,6 +85,13 @@ class OrderRead(BaseModel):
     updated_at: datetime | None = None
 
 
+class OrderPreviewGroupRead(BaseModel):
+    order: OrderRead
+    confirmation_token: str
+    eta: ETAEstimateRead
+    requires_high_value_confirmation: bool
+
+
 class OrderPreviewResponse(BaseModel):
     order: OrderRead
     confirmation_token: str
@@ -92,11 +99,18 @@ class OrderPreviewResponse(BaseModel):
     requires_high_value_confirmation: bool
     high_value_threshold: Decimal
     safety_disclaimer: str
+    orders: list[OrderPreviewGroupRead] = Field(default_factory=list)
+    combined_subtotal: Decimal | None = None
+    combined_delivery_fee: Decimal | None = None
+    combined_tax: Decimal | None = None
+    combined_total_amount: Decimal | None = None
+    is_multi_restaurant: bool = False
 
 
 class OrderConfirmResponse(BaseModel):
     order: OrderRead
     replayed: bool
+    orders: list[OrderRead] = Field(default_factory=list)
 
 
 class OrderListResponse(BaseModel):

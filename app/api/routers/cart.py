@@ -54,6 +54,7 @@ def _build_cart_summary(
         subtotal=report.subtotal,
         valid=report.valid,
         validation_errors=report.errors,
+        restaurant_ids=report.restaurant_ids,
         safety_disclaimer=report.safety_disclaimer,
     )
 
@@ -90,8 +91,9 @@ def get_cart(
     status_code=status.HTTP_201_CREATED,
     summary="Add item to cart",
     description=(
-        "Adds a dish to the active cart enforcing open status, single-restaurant policy, "
-        "dietary/allergen safety, quantity limits, and budget limits."
+        "Adds a dish to the active cart enforcing open status, "
+        "dietary/allergen safety, quantity limits, and budget limits. "
+        "Dishes from multiple restaurants are supported in one cart."
     ),
     responses={
         400: {"model": APIErrorResponse},

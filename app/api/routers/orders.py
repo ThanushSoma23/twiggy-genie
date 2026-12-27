@@ -24,6 +24,7 @@ from app.schemas.order import (
     OrderConfirmRequest,
     OrderConfirmResponse,
     OrderListResponse,
+    OrderPreviewGroupRead,
     OrderPreviewRequest,
     OrderPreviewResponse,
     OrderRead,
@@ -91,6 +92,29 @@ def preview_order(
         requires_high_value_confirmation=result.requires_high_value_confirmation,
         high_value_threshold=result.high_value_threshold,
         safety_disclaimer=result.safety_disclaimer,
+        orders=[
+            OrderPreviewGroupRead(
+                order=OrderRead.model_validate(grp.order),
+                confirmation_token=grp.confirmation_token,
+                eta=ETAEstimateRead(
+                    prep_minutes=grp.eta.prep_minutes,
+                    travel_minutes=grp.eta.travel_minutes,
+                    total_eta_minutes=grp.eta.total_eta_minutes,
+                    distance_km=grp.eta.distance_km,
+                    is_provisional=grp.eta.is_provisional,
+                    provider_name=grp.eta.provider_name,
+                    estimate_label=grp.eta.estimate_label,
+                    disclaimer=grp.eta.disclaimer,
+                ),
+                requires_high_value_confirmation=grp.requires_high_value_confirmation,
+            )
+            for grp in (result.groups or [])
+        ],
+        combined_subtotal=result.combined_subtotal,
+        combined_delivery_fee=result.combined_delivery_fee,
+        combined_tax=result.combined_tax,
+        combined_total_amount=result.combined_total_amount,
+        is_multi_restaurant=result.is_multi_restaurant,
     )
 
 
@@ -149,6 +173,7 @@ def confirm_order(
     return OrderConfirmResponse(
         order=OrderRead.model_validate(result.order),
         replayed=result.replayed,
+        orders=[OrderRead.model_validate(o) for o in (result.orders or [result.order])],
     )
 
 

@@ -120,6 +120,13 @@ export interface ChatMessage {
   clarifyingQuestions?: string[];
   mode?: string;
   agentReady?: boolean;
+  exploreMode?: 'veg' | 'nonveg' | null;
+  pendingModeSwitch?: {
+    target_mode: 'veg' | 'nonveg';
+    original_query: string | null;
+    reason: string;
+    requires_profile_confirm: boolean;
+  } | null;
   disclaimer?: string;
 }
 

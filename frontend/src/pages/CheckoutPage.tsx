@@ -24,6 +24,8 @@ const PAYMENT_OPTIONS = [
 export function CheckoutPage() {
   const {
     isBackendConnected,
+    isLoadingCatalog,
+    getRestaurantById,
     cart,
     cartRestaurantName,
     subtotal,
@@ -51,10 +53,18 @@ export function CheckoutPage() {
     }
   }, [address, profile.defaultAddress]);
 
-  const effectiveSubtotal = preview ? Number(preview.order.subtotal) : subtotal;
-  const effectiveDeliveryFee = preview ? Number(preview.order.delivery_fee) : deliveryFee;
-  const effectiveTax = preview ? Number(preview.order.tax) : tax;
-  const effectiveTotal = preview ? Number(preview.order.total_amount) : totalAmount;
+  const effectiveSubtotal = preview
+    ? Number(preview.combined_subtotal ?? preview.order.subtotal)
+    : subtotal;
+  const effectiveDeliveryFee = preview
+    ? Number(preview.combined_delivery_fee ?? preview.order.delivery_fee)
+    : deliveryFee;
+  const effectiveTax = preview
+    ? Number(preview.combined_tax ?? preview.order.tax)
+    : tax;
+  const effectiveTotal = preview
+    ? Number(preview.combined_total_amount ?? preview.order.total_amount)
+    : totalAmount;
   const isHighValue = preview
     ? preview.requires_high_value_confirmation
     : effectiveTotal > 2000;
@@ -289,7 +299,9 @@ export function CheckoutPage() {
           {preview && (
             <section className="rounded-2xl border border-forest/25 bg-forest/5 p-4 text-xs text-charcoal-soft">
               <p className="font-semibold text-charcoal">
-                Order preview ready · {preview.order.order_number}
+                {preview.is_multi_restaurant && preview.orders && preview.orders.length > 1
+                  ? `Multi-restaurant preview ready · ${preview.orders.length} separate orders (${preview.orders.map((o) => o.order.order_number).join(', ')})`
+                  : `Order preview ready · ${preview.order.order_number}`}
               </p>
               <p className="mt-1">
                 {preview.eta.estimate_label} ({preview.eta.total_eta_minutes} mins).{' '}
@@ -335,6 +347,14 @@ export function CheckoutPage() {
               <li key={dish.id} className="flex justify-between gap-3 py-2.5">
                 <span className="text-charcoal-soft">
                   {quantity} × {dish.name}
+                  <span className="block text-[11px] text-charcoal-muted">
+                    {(() => {
+                      const resolved =
+                        getRestaurantById(dish.restaurantId)?.name || dish.restaurantName || '';
+                      if (resolved && !/^R\d{3,}$/i.test(resolved)) return resolved;
+                      return isLoadingCatalog ? 'Loading restaurant…' : 'Restaurant';
+                    })()}
+                  </span>
                 </span>
                 <span className="shrink-0 font-semibold text-charcoal">
                   {formatINR(dish.price * quantity)}

@@ -59,4 +59,5 @@ class CartSummaryResponse(BaseModel):
     subtotal: Decimal
     valid: bool
     validation_errors: list[str] = Field(default_factory=list)
+    restaurant_ids: list[str] = Field(default_factory=list)
     safety_disclaimer: str

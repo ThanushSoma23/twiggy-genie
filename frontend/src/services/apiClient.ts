@@ -180,6 +180,7 @@ export interface BackendCartSummary {
   subtotal: string | number;
   valid: boolean;
   validation_errors: string[];
+  restaurant_ids?: string[];
   safety_disclaimer: string;
 }
 
@@ -232,6 +233,13 @@ export interface BackendOrder {
   created_at: string | null;
 }
 
+export interface BackendOrderPreviewGroup {
+  order: BackendOrder;
+  confirmation_token: string;
+  eta: BackendETAEstimate;
+  requires_high_value_confirmation: boolean;
+}
+
 export interface BackendOrderPreviewResponse {
   order: BackendOrder;
   confirmation_token: string;
@@ -239,11 +247,18 @@ export interface BackendOrderPreviewResponse {
   requires_high_value_confirmation: boolean;
   high_value_threshold: string | number;
   safety_disclaimer: string;
+  orders?: BackendOrderPreviewGroup[];
+  combined_subtotal?: string | number | null;
+  combined_delivery_fee?: string | number | null;
+  combined_tax?: string | number | null;
+  combined_total_amount?: string | number | null;
+  is_multi_restaurant?: boolean;
 }
 
 export interface BackendOrderConfirmResponse {
   order: BackendOrder;
   replayed: boolean;
+  orders?: BackendOrder[];
 }
 
 export interface BackendOrderListResponse {
@@ -265,6 +280,13 @@ export interface BackendChatResponse {
   cart: BackendCartSummary | null;
   order_preview: BackendOrderPreviewResponse | null;
   requires_confirmation: boolean;
+  explore_mode?: 'veg' | 'nonveg' | null;
+  pending_mode_switch?: {
+    target_mode: 'veg' | 'nonveg';
+    original_query: string | null;
+    reason: string;
+    requires_profile_confirm: boolean;
+  } | null;
   tool_trace: string[];
   active_constraints: Record<string, unknown>;
   safety_disclaimer: string;
@@ -417,7 +439,7 @@ export function mapBackendDish(raw: BackendDish, restaurant?: Restaurant): Dish 
   return {
     id: raw.id,
     restaurantId: raw.restaurant_id,
-    restaurantName: restaurant?.name ?? raw.restaurant_id,
+    restaurantName: restaurant?.name ?? '',
     name: raw.name,
     category: cuisine,
     description: restaurant
@@ -496,7 +518,7 @@ export function mapBackendOrder(
     id: raw.id,
     orderNumber: raw.order_number,
     restaurantId: raw.restaurant_id,
-    restaurantName: restaurant?.name ?? raw.restaurant_id,
+    restaurantName: restaurant?.name ?? 'Restaurant',
     restaurantImage: restaurant?.image ?? pickCuisineImage(restaurantCuisine, raw.restaurant_id),
     status: raw.status,
     items: (raw.items ?? []).map((item) => ({
@@ -531,16 +553,26 @@ export function mapBackendCartItems(
   return (summary.cart.items ?? []).map((item) => {
     const existing = dishesById.get(item.dish_id);
     if (existing) {
+      const resolvedRest = restaurantsById.get(existing.restaurantId);
+      const safeRestName =
+        resolvedRest?.name ||
+        (existing.restaurantName && !/^R\d{3,}$/i.test(existing.restaurantName)
+          ? existing.restaurantName
+          : '');
       return {
         itemId: item.id,
-        dish: { ...existing, price: Number(item.unit_price_snapshot) || existing.price },
+        dish: {
+          ...existing,
+          restaurantName: safeRestName,
+          price: Number(item.unit_price_snapshot) || existing.price,
+        },
         quantity: item.quantity,
       };
     }
     const fallbackDish: Dish = {
       id: item.dish_id,
       restaurantId: summary.cart.restaurant_id ?? '',
-      restaurantName: restaurant?.name ?? summary.cart.restaurant_id ?? 'Restaurant',
+      restaurantName: restaurant?.name ?? '',
       name: item.dish_id,
       category: restaurant?.cuisine ?? 'Menu',
       description: '',
@@ -797,6 +829,7 @@ export const twiggyApi = {
     city?: string | null;
     delivery_address?: string | null;
     diet_type?: DietType | null;
+    explore_mode?: 'veg' | 'nonveg' | null;
     excluded_allergens?: string[];
     max_price?: number | null;
   }) =>

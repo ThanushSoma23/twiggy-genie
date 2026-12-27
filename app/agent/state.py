@@ -44,9 +44,10 @@ class ShortlistItem:
     allergens: list[str]
     prep_minutes: int
     rating: float
+    restaurant_name: str | None = None
 
     def to_public_dict(self, index: int) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "index": index,
             "dish_id": self.dish_id,
             "name": self.name,
@@ -59,6 +60,26 @@ class ShortlistItem:
             "prep_minutes": self.prep_minutes,
             "rating": self.rating,
         }
+        if self.restaurant_name:
+            payload["restaurant_name"] = self.restaurant_name
+        return payload
+
+    def to_synthesis_dict(self, index: int) -> dict[str, Any]:
+        """Public representation for user-facing reply synthesis (never exposes internal IDs)."""
+        payload: dict[str, Any] = {
+            "index": index,
+            "name": self.name,
+            "price": self.price,
+            "veg_type": self.veg_type,
+            "jain_friendly": self.jain_friendly,
+            "spice_level": self.spice_level,
+            "allergens": list(self.allergens),
+            "prep_minutes": self.prep_minutes,
+            "rating": self.rating,
+        }
+        if self.restaurant_name:
+            payload["restaurant_name"] = self.restaurant_name
+        return payload
 
 
 @dataclass
@@ -77,6 +98,10 @@ class ConversationConstraints:
     # Whether the user explicitly confirmed overriding a saved profile diet for this chat.
     profile_diet_override_confirmed: bool = False
     pending_diet_override: str | None = None
+    # Active frontend/conversation exploration toggle ("veg" | "nonveg" | None).
+    # Kept strictly separate from persistent saved `profile_diet_type`.
+    explore_mode: str | None = None
+    pending_mode_switch: dict[str, Any] | None = None
     # Strictly monotonic allergen exclusions (union of profile + all conversation turns).
     excluded_allergens: list[str] = field(default_factory=list)
     cuisine: str | None = None
@@ -88,6 +113,7 @@ class ConversationConstraints:
     food_mood: str | None = None
     current_topic: str | None = None
     last_search_query: str | None = None
+    last_requested_category: str | None = None
     rejected_dish_ids: list[str] = field(default_factory=list)
     rejected_keywords: list[str] = field(default_factory=list)
     last_recommendations: list[ShortlistItem] = field(default_factory=list)
@@ -108,6 +134,12 @@ class ConversationConstraints:
             "delivery_address": self.delivery_address,
             "diet_type": self.diet_type,
             "profile_diet_type": self.profile_diet_type,
+            "explore_mode": self.explore_mode,
+            "last_search_query": self.last_search_query,
+            "last_requested_category": self.last_requested_category,
+            "pending_mode_switch": dict(self.pending_mode_switch)
+            if self.pending_mode_switch
+            else None,
             "pending_diet_override": self.pending_diet_override,
             "excluded_allergens": list(self.excluded_allergens),
             "cuisine": self.cuisine,
@@ -215,6 +247,10 @@ def merge_constraints(
         profile_excluded_allergens=list(existing.profile_excluded_allergens),
         profile_diet_override_confirmed=existing.profile_diet_override_confirmed,
         pending_diet_override=existing.pending_diet_override,
+        explore_mode=existing.explore_mode,
+        pending_mode_switch=(
+            dict(existing.pending_mode_switch) if existing.pending_mode_switch else None
+        ),
         excluded_allergens=merged_allergens,
         cuisine=cuisine.strip() if cuisine and cuisine.strip() else existing.cuisine,
         min_spice_level=new_min_spice,
@@ -224,6 +260,7 @@ def merge_constraints(
         food_mood=existing.food_mood,
         current_topic=existing.current_topic,
         last_search_query=existing.last_search_query,
+        last_requested_category=existing.last_requested_category,
         rejected_dish_ids=list(existing.rejected_dish_ids),
         rejected_keywords=list(existing.rejected_keywords),
         last_recommendations=list(existing.last_recommendations),

@@ -277,6 +277,8 @@ interface AppContextValue {
   confirmOrder: (params: ConfirmOrderParams) => Promise<DemoOrder>;
   reorder: (order: DemoOrder) => Promise<boolean>;
   chatMessages: ChatMessage[];
+  chatExploreMode: 'veg' | 'nonveg';
+  setChatExploreMode: (mode: 'veg' | 'nonveg') => void;
   isSendingChat: boolean;
   sendChatMessage: (text: string) => Promise<void>;
   resetChat: () => void;
@@ -331,6 +333,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       ? BACKEND_INITIAL_CHAT
       : loadFromStorage(STORAGE_KEYS.chat, DEMO_INITIAL_CHAT),
   );
+  const [chatExploreMode, setChatExploreModeState] = useState<'veg' | 'nonveg'>(() => {
+    const initialProfile = IS_BACKEND_CONFIGURED
+      ? BACKEND_PROFILE_DEFAULTS
+      : loadFromStorage(STORAGE_KEYS.profile, INITIAL_PROFILE);
+    return initialProfile.dietType === 'veg' || initialProfile.dietType === 'jain'
+      ? 'veg'
+      : 'nonveg';
+  });
+  const hasUserToggledExploreModeRef = useRef<boolean>(false);
   const [conversationId, setConversationId] = useState<string | null>(() =>
     IS_BACKEND_CONFIGURED
       ? loadFromStorage<string | null>(STORAGE_KEYS.chatConversationId, null)
@@ -402,6 +413,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const closeAuthModal = useCallback(() => setAuthModalOpen(false), []);
 
+  const setChatExploreMode = useCallback((mode: 'veg' | 'nonveg') => {
+    hasUserToggledExploreModeRef.current = true;
+    setChatExploreModeState(mode);
+  }, []);
+
   const resetUserScopedState = useCallback(() => {
     setProfile(BACKEND_PROFILE_DEFAULTS);
     setCart([]);
@@ -412,6 +428,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     setOrdersError(null);
     setChatMessages(BACKEND_INITIAL_CHAT);
     setConversationId(null);
+    hasUserToggledExploreModeRef.current = false;
+    setChatExploreModeState('nonveg');
   }, []);
 
   const applyCartSummary = useCallback(
@@ -420,19 +438,43 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         .map((i) => i.dish_id)
         .filter((id) => !dishesByIdRef.current.has(id));
 
-      if (missingIds.length > 0 && summary.cart.restaurant_id) {
-        try {
-          const rest = restaurantsByIdRef.current.get(summary.cart.restaurant_id);
-          const menu = await twiggyApi.getRestaurantMenu(
-            summary.cart.restaurant_id,
-            new URLSearchParams({ only_available: 'false' }),
-          );
-          for (const rawDish of menu.items) {
-            dishesByIdRef.current.set(rawDish.id, mapBackendDish(rawDish, rest));
-          }
-        } catch {
-          // Keep safe fallback mapping if menu hydration fails.
-        }
+      const restaurantIdsToHydrate = Array.from(
+        new Set(
+          [
+            ...(summary.restaurant_ids ?? []),
+            ...(summary.cart.restaurant_id ? [summary.cart.restaurant_id] : []),
+          ].filter(Boolean),
+        ),
+      );
+      if (missingIds.length > 0 && restaurantIdsToHydrate.length > 0) {
+        await Promise.allSettled(
+          restaurantIdsToHydrate.map(async (rid) => {
+            try {
+              let rest = restaurantsByIdRef.current.get(rid);
+              if (!rest) {
+                try {
+                  const detail = await twiggyApi.getRestaurant(rid);
+                  rest = mapBackendRestaurant(detail);
+                  restaurantsByIdRef.current.set(rid, rest);
+                  setRestaurants((prev) =>
+                    prev.some((r) => r.id === rest!.id) ? prev : [...prev, rest!],
+                  );
+                } catch {
+                  // Catalog hydration will resolve restaurant metadata once loaded.
+                }
+              }
+              const menu = await twiggyApi.getRestaurantMenu(
+                rid,
+                new URLSearchParams({ only_available: 'false' }),
+              );
+              for (const rawDish of menu.items) {
+                dishesByIdRef.current.set(rawDish.id, mapBackendDish(rawDish, rest));
+              }
+            } catch {
+              // Keep safe fallback mapping if menu hydration fails.
+            }
+          }),
+        );
       }
 
       setCart(mapBackendCartItems(summary, dishesByIdRef.current, restaurantsByIdRef.current));
@@ -457,7 +499,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     ]);
 
     if (profileRes.status === 'fulfilled') {
-      setProfile(mapBackendProfile(profileRes.value, BACKEND_PROFILE_DEFAULTS));
+      const mappedProfile = mapBackendProfile(profileRes.value, BACKEND_PROFILE_DEFAULTS);
+      setProfile(mappedProfile);
+      if (!hasUserToggledExploreModeRef.current) {
+        setChatExploreModeState(
+          mappedProfile.dietType === 'veg' || mappedProfile.dietType === 'jain'
+            ? 'veg'
+            : 'nonveg',
+        );
+      }
     } else if (profileRes.reason instanceof APIRequestError && profileRes.reason.status !== 401) {
       showToast(profileRes.reason.message, 'warning');
     }
@@ -498,8 +548,40 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
       if (restRes.status === 'fulfilled') {
         const mappedRestaurants = restRes.value.items.map(mapBackendRestaurant);
-        restaurantsByIdRef.current = new Map(mappedRestaurants.map((r) => [r.id, r]));
+        const restMap = new Map(mappedRestaurants.map((r) => [r.id, r]));
+        restaurantsByIdRef.current = restMap;
         setRestaurants(mappedRestaurants);
+
+        // Backfill real restaurant names onto any cart items, cached dishes, or orders
+        // that arrived before the restaurant catalog finished hydrating.
+        for (const [dishId, cachedDish] of dishesByIdRef.current.entries()) {
+          const rest = restMap.get(cachedDish.restaurantId);
+          if (rest && cachedDish.restaurantName !== rest.name) {
+            dishesByIdRef.current.set(dishId, {
+              ...cachedDish,
+              restaurantName: rest.name,
+              cuisine: rest.cuisine,
+              category: rest.cuisine,
+            });
+          }
+        }
+        setCart((prev) =>
+          prev.map((item) => {
+            const rest = restMap.get(item.dish.restaurantId);
+            if (!rest || item.dish.restaurantName === rest.name) return item;
+            return {
+              ...item,
+              dish: { ...item.dish, restaurantName: rest.name },
+            };
+          }),
+        );
+        setOrders((prev) =>
+          prev.map((ord) => {
+            const rest = restMap.get(ord.restaurantId);
+            if (!rest || ord.restaurantName === rest.name) return ord;
+            return { ...ord, restaurantName: rest.name, restaurantImage: rest.image };
+          }),
+        );
 
         const backendCities = Array.from(new Set(mappedRestaurants.map((r) => r.city))).sort();
         if (backendCities.length > 0) {
@@ -782,13 +864,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         setCart((prev) => {
-          if (prev.length > 0 && prev[0].dish.restaurantId !== dish.restaurantId) {
-            showToast(
-              `Started a fresh cart from ${dish.restaurantName} (single-restaurant order).`,
-              'info',
-            );
-            return [{ dish, quantity }];
-          }
           const existing = prev.find((item) => item.dish.id === dish.id);
           if (existing) {
             showToast(`Updated ${dish.name} quantity in cart.`);
@@ -910,19 +985,31 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     if (IS_BACKEND_CONFIGURED && backendSubtotal !== null) return backendSubtotal;
     return cart.reduce((acc, item) => acc + item.dish.price * item.quantity, 0);
   }, [backendSubtotal, cart]);
-  const deliveryFee = cart.length > 0 ? DELIVERY_FEE : 0;
+  const cartRestaurantCount = useMemo(
+    () => new Set(cart.map((item) => item.dish.restaurantId)).size,
+    [cart],
+  );
+  const deliveryFee = cart.length > 0 ? DELIVERY_FEE * Math.max(1, cartRestaurantCount) : 0;
   const tax = cart.length > 0 ? Math.round(subtotal * TAX_RATE * 100) / 100 : 0;
   const totalAmount = subtotal + deliveryFee + tax;
   const cartRestaurantId =
     (IS_BACKEND_CONFIGURED ? backendCartRestaurantId : null) ??
-    (cart.length > 0 ? cart[0].dish.restaurantId : null);
+    (cartRestaurantCount === 1 ? cart[0].dish.restaurantId : null);
   const cartRestaurantName = useMemo(() => {
+    if (cartRestaurantCount > 1) {
+      return `${cartRestaurantCount} restaurants`;
+    }
     if (cartRestaurantId) {
       const rest = restaurantsByIdRef.current.get(cartRestaurantId);
-      if (rest) return rest.name;
+      if (rest?.name) return rest.name;
     }
-    return cart.length > 0 ? cart[0].dish.restaurantName : null;
-  }, [cart, cartRestaurantId]);
+    const fallbackName = cart.length > 0 ? cart[0].dish.restaurantName : '';
+    if (fallbackName && !/^R\d{3,}$/i.test(fallbackName)) {
+      return fallbackName;
+    }
+    if (cart.length === 0) return null;
+    return isLoadingCatalog ? 'Loading restaurant…' : 'Restaurant';
+  }, [cart, cartRestaurantCount, cartRestaurantId, isLoadingCatalog, restaurants]);
 
   const updateProfile = useCallback(
     async (next: UserProfile): Promise<boolean> => {
@@ -1012,14 +1099,21 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         },
         params.idempotencyKey,
       );
-      const mapped = mapBackendOrder(response.order, restaurantsByIdRef.current);
-      setOrders((prev) => [mapped, ...prev.filter((o) => o.id !== mapped.id)]);
+      const allOrders = (response.orders && response.orders.length > 0
+        ? response.orders
+        : [response.order]
+      ).map((o) => mapBackendOrder(o, restaurantsByIdRef.current));
+      const mapped = allOrders[0];
+      const allIds = new Set(allOrders.map((o) => o.id));
+      setOrders((prev) => [...allOrders, ...prev.filter((o) => !allIds.has(o.id))]);
       await refreshCart();
-      showToast(
-        response.replayed
-          ? `Order ${mapped.orderNumber} already confirmed.`
-          : `Order ${mapped.orderNumber} confirmed!`,
-      );
+      const label =
+        allOrders.length > 1
+          ? `${allOrders.length} orders confirmed!`
+          : response.replayed
+            ? `Order ${mapped.orderNumber} already confirmed.`
+            : `Order ${mapped.orderNumber} confirmed!`;
+      showToast(label);
       return mapped;
     },
     [refreshCart, showToast],
@@ -1044,11 +1138,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
       setIsCartBusy(true);
       try {
-        if (cart.length > 0 && cartRestaurantId && cartRestaurantId !== order.restaurantId) {
-          for (const existing of cart) {
-            await twiggyApi.removeCartItem(existing.itemId ?? existing.dish.id);
-          }
-        }
         let latestSummary: BackendCartSummary | null = null;
         for (const item of order.items) {
           latestSummary = await twiggyApi.addCartItem({
@@ -1071,7 +1160,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setIsCartBusy(false);
       }
     },
-    [applyCartSummary, cart, cartRestaurantId, refreshCart, showToast],
+    [applyCartSummary, refreshCart, showToast],
   );
 
   const sendChatMessage = useCallback(
@@ -1086,7 +1175,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       };
 
       if (!IS_BACKEND_CONFIGURED) {
-        const assistantMsg = buildDemoGenieReply(cleaned, profile);
+        const effectiveProfile: UserProfile =
+          chatExploreMode === 'veg' && profile.dietType !== 'jain'
+            ? { ...profile, dietType: 'veg' }
+            : chatExploreMode === 'nonveg' && profile.dietType === 'veg'
+              ? { ...profile, dietType: 'nonveg' }
+              : profile;
+        const assistantMsg = buildDemoGenieReply(cleaned, effectiveProfile);
         setChatMessages((prev) => [...prev, userMsg, assistantMsg]);
         return;
       }
@@ -1100,8 +1195,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           conversation_id: conversationId,
           city: normalizeCityForBackend(location) || null,
           delivery_address: profile.defaultAddress.trim() || null,
+          explore_mode: chatExploreMode,
         });
         setConversationId(response.conversation_id);
+        if (response.explore_mode === 'veg' || response.explore_mode === 'nonveg') {
+          hasUserToggledExploreModeRef.current = true;
+          setChatExploreModeState(response.explore_mode);
+        }
         const mappedRecs = (response.recommendations ?? []).map((raw) => {
           const dish = mapBackendDish(raw, restaurantsByIdRef.current.get(raw.restaurant_id));
           dishesByIdRef.current.set(dish.id, dish);
@@ -1121,6 +1221,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           clarifyingQuestions: response.clarifying_questions ?? [],
           mode: response.mode,
           agentReady: response.agent_ready,
+          exploreMode: response.explore_mode ?? null,
+          pendingModeSwitch: response.pending_mode_switch ?? null,
           disclaimer: response.safety_disclaimer,
         };
         setChatMessages((prev) => [...prev, assistantMsg]);
@@ -1140,14 +1242,26 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setIsSendingChat(false);
       }
     },
-    [applyCartSummary, conversationId, location, profile, requireAuthForAction, showToast],
+    [
+      applyCartSummary,
+      chatExploreMode,
+      conversationId,
+      location,
+      profile,
+      requireAuthForAction,
+      showToast,
+    ],
   );
 
   const resetChat = useCallback(() => {
     setChatMessages(IS_BACKEND_CONFIGURED ? BACKEND_INITIAL_CHAT : DEMO_INITIAL_CHAT);
     setConversationId(null);
+    hasUserToggledExploreModeRef.current = false;
+    setChatExploreModeState(
+      profile.dietType === 'veg' || profile.dietType === 'jain' ? 'veg' : 'nonveg',
+    );
     showToast('Started a fresh conversation with Genie.', 'info');
-  }, [showToast]);
+  }, [profile.dietType, showToast]);
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -1206,6 +1320,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       confirmOrder,
       reorder,
       chatMessages,
+      chatExploreMode,
+      setChatExploreMode,
       isSendingChat,
       sendChatMessage,
       resetChat,
@@ -1227,6 +1343,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       cartRestaurantName,
       cartValidationErrors,
       catalogError,
+      chatExploreMode,
       chatMessages,
       clearCart,
       closeAuthModal,
@@ -1260,6 +1377,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       restaurants,
       safetyDisclaimer,
       sendChatMessage,
+      setChatExploreMode,
       setLocation,
       showToast,
       signIn,
